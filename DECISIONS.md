@@ -1,0 +1,740 @@
+# Decisions
+
+Why GtaTools does what it does, with the files that showed it. Code comments cite entries as "DECISIONS N".
+Entries are in the order they were written; a later entry can supersede an earlier one (it says so in both).
+Paths in entries 1-64 name the C++ tree, removed in 65.
+
+## Starting point (before entry 1)
+- `core/src/ImgArchive.cpp`, `core/include/ImgArchive.h`: GTA SA VER2 `.img` read/write (same style as TextureDb). Rebuilding an unchanged archive is byte-identical to the original (checked on player.img).
+- `core/src/RwChunks.cpp`, `core/include/RwChunks.h`: RenderWare chunk-tree checker for DFF/TXD.
+- `apps/cli/gtatool.cpp` + `apps/CMakeLists.txt`: console app for all these file types (`detect`, `img list|validate|extract|replace|add|remove`, `rw check`, `texdb list|validate`). Builds on Linux and Windows with no Win32/ImGui dependency.
+- `tests/test_img.cpp`: 9 new tests. All 53 core tests pass on Linux.
+- `tools/imgtool.py` (earlier Python prototype, superseded by gtatool).
+
+## 1. ImGui integration not done
+- ImGui integration not done. The Windows GUI cannot be compiled here, so I left `main.cpp` alone. The core and the CLI are the parts I could test. Wiring the IMG browser into the ImGui app is the next step.
+
+## 2. Affiliate names with spaces
+- Affiliate names with spaces (`affiliate=example text`) now read the whole quoted value. Regression test added.
+
+## 3. PS3 `.tmb` files are rebuilt on save
+- PS3 `.tmb` files are rebuilt on save: one record per texture, in TXT order. Replaced textures get a new small mip, deleted ones are dropped, added ones are appended. Unchanged records are copied byte-for-byte.
+   - **Unverified:** the 8x8 DXT and 1x1 RGBA tail contents are a box-filtered guess. The real game convention is unknown, and I could not test the game.
+
+## 4. Release build warnings
+- Release build warnings (C4005 for `WIN32_LEAN_AND_MEAN` / `NOMINMAX`) fixed by guarding the `#define`s in `main.cpp` and `ImageIO.cpp`.
+
+## 5. VER2 name fields are kept raw
+- VER2 name fields are kept raw on rebuild, because the originals have leftover bytes after the terminating zero.
+
+## 6. Replacement rules for DFF/TXD
+- Replacement rules for DFF/TXD: the chunk tree must be valid, and top-level chunks must be clumps (DFF) or a texture dictionary (TXD). A change in the top-level clump count is blocked unless `--allow-structure-change` is given. `--force` writes anyway and prints warnings.
+
+## 7. Container chunk types
+- Container chunk types were taken from the observed player DFFs, not from a complete RenderWare spec. Other file types may need more entries in `CONTAINERS`.
+   - **Severity rule:** only a first top-level clump that is broken, or a file with no chunks, is an error. Problems inside containers, or after a valid first chunk (raw pixel or vertex data, or layouts the checker does not know), are warnings. About 1,200 `gta_int.img` DFFs hit those warnings, so they are not proof of a bad file.
+   - `gta_int.img` (1,967 entries, VER2) contains 1,901 DFF, 35 COL, 26 IPL and 5 IFP entries. COL, IPL and IFP are not checked yet.
+
+## 8. The 21 overrunning DFFs in `cutscene.img` are reported as warnings, not errors
+- The 21 overrunning DFFs in `cutscene.img` are reported as warnings, not errors. The uploaded file is an unmodified copy of the game's archive, so these entries ship that way. Each clump header claims 0.5–10 KB more than its directory entry holds, and the next entry starts right after the allocation. The cause is unknown. The game may load them fine, or it may show missing geometry. I did not test in-game. Nothing is repaired.
+
+## 9. PNG import and DFF viewer not built
+- PNG import and DFF viewer not built. They need a DFF geometry parser and a viewer, which is a separate piece of work.
+
+## 10. Layout recovery for drifted directories (PC player.img)
+- Layout recovery for drifted directories (PC player.img). The PC directory is self-consistent but points at the wrong bytes after the first entry. `ImgArchive::Parse` checks that each DFF/TXD entry starts with a RenderWare chunk (type or library-id check), and if not, scans the data for entries. Names come from the directory in order. Mismatches are listed as warnings (here: `zorromask.dff`/`zorro.txd` swapped, and one DFF with no directory name, kept as `unnamed_542.dff`). The rebuild writes a consistent directory, and the rebuilt PC file reads back with 0 problems.
+    - I compared with `gta-img` (connorhaigh): its V2 reader takes the length from the first 16-bit field and ignores the second, so it would also trust the directory. It has no recovery.
+
+## 11. `gtatool img rebuild`
+- `gtatool img rebuild` writes the archive with a directory that matches the data. SA archives rebuild byte-identical.
+
+## Not verified (as of entry 11)
+- Whether the game loads modified archives or `.tmb` files without crashing.
+- The `.tmb` tail pixel convention (see 3).
+
+## 12. Unlisted data is counted and blocks rebuild unless forced
+- Parse counts non-zero sectors that no directory entry or the header covers (`Archive::unlistedSectors()`) and adds a warning.
+- `img rebuild` refuses when that count is non-zero, unless `--force` is given. Build() drops those bytes, and so do gta-img and fastman92's IMG Console (both read from the source).
+- Recovered layouts skip this check and say so in a warning. Recovery turns every data run into an entry, so nothing is dropped there.
+- Build() already rejects entries over 65535 sectors and names outside 1-23 ASCII bytes, matching gta-img's limits.
+
+## 13. Overstated geometry sizes: preserved, not corrected
+- In the 21 cutscene DFFs the geometry count in the 0x1A list matches the number of geometry headers (checked by scan). Most geometries chain exactly; others declare sizes a few hundred bytes larger than the distance to the next geometry. The summed overlap is close to, but not exactly, the clump overrun, so the exact rule is not proven.
+- Earlier note that geometry headers sit "inside" the previous geometry's extension was wrong: the overlap is size inflation, not nesting.
+- Save keeps entry bytes verbatim (no size rewriting), because a "corrected" layout is unproven and could break loading. A test pins this.
+
+## 14. Rule for the cutscene clump overrun (supersedes the "unproven" part of 13)
+- In all 21 overrunning DFFs of the clean cutscene.img: every geometry with flag bit 0x20000 declares 4 bytes per vertex that the file does not store, and the sum equals the clump overrun exactly. Geometries without that flag chain exactly. It is not compression; the stored data is just shorter than the declared sizes.
+- `rw::ExplainClumpOverrun` implements this; `img validate` says "explained" or "NOT explained". Geometry headers are found by byte-wise scan (chunk sizes are not 4-aligned).
+- The rule does NOT hold for the 3 overrunning DFFs in gta_int.img (off by 24 bytes in two, half in one). They stay "NOT explained".
+- Save is unchanged: bytes are written verbatim. The rule is a diagnostic, not a rewrite, since the game loads these files as shipped.
+
+## 15. Overrun rule restated in UV sets (refines 14)
+- DragonFF (gtaLib/native_ps2.py) reads the UV-set count from geometry flag bits 16-23 and 4 bytes per vertex per set. The earlier "bit 0x20000" is that count being 2. The rule is now: missing = 4 x vertices x (sets - 1) for native geometries (flag 0x01000000).
+- Same result on the 21 cutscene files; additionally explains gta_int's int_rest_main (3 sets, exactly 8 x vertices). int_boxing07 and range_main (3 sets) still do not fit (actual 4 x vertices - 24), so they stay "NOT explained".
+- Other tools read through native data by its packet structure, not by declared chunk sizes. IMG directory: DragonFF reads the size as a u32; the others as u16. Not changed here.
+
+## 16. Directory size fields
+- VER2 row = u32 offset, u16 sectors, u16 second word, 24-byte name. gta-img writes the second word as 0 ("unused"); IMG Console names the two words second-priority and first-priority size and uses the second word when non-zero; DragonFF reads both as one u32. All real files here (cutscene, gta_int, both player.img) have 0 in the second word.
+- We read the first u16 as the size, write 0 in the second, and now warn when a file has a non-zero second word.
+
+## 17. DragonFF check of the three gta_int overruns (run with the user's permission)
+- int_boxing07 (2762 verts) and range_main (1889 verts): DragonFF loads them and recovers every declared vertex, one UV layer and prelit colours for each, though the flags declare 3 UV sets. The data is complete; only declared sizes are inflated.
+- int_rest_main (1670 verts): DragonFF fails on the file as stored, because it follows the declared native-chunk size past the end of the file. With zeros appended up to the declared clump size it loads all 1670 verts, one UV layer, prelit colours. So its data is complete too.
+- Still unexplained: why boxing07 and range_main are 4 x verts - 24 short while rest_main is exactly 8 x verts short. Stored data in all three = 1 UV set + prelit colours, so the 3-set count in the flags does not match what is stored.
+- A game-side check is still missing: nothing here shows whether the game reads these files.
+
+## 18. gta_int and cutscene geometry is mobile WDGL, not PS2 (corrects 13-15)
+- Tracing DragonFF showed `native_wdgl.py` is the reader that runs on gta_int.img, not `native_ps2.py`. My "PS2-style" description in 13-15 was wrong: this is the mobile (War Drum OpenGL) layout. The 4-bytes-per-vertex-per-UV-set rule in 14/15 is still what matches the 21 cutscene files, but its explanation in terms of PS2 UV packets is not established.
+- WDGL native chunk (0x510) body: u32 attribute count, 24-byte descriptors (id, type, normalized, components, stride, offset), then one interleaved buffer of vertices x stride. `rw::ReadWdglGeometries` reads that without using declared sizes; `gtatool rw info FILE` prints it.
+- Checked against DragonFF on int_boxing07, range_main and int_rest_main: vertex counts and x/y/z ranges identical. int_rest_main (which DragonFF cannot read as stored) is readable here.
+- In all three, the 0x510 declared size exceeds 4 + 24 x attributes + vertices x stride by exactly the clump's overrun (11024, 13360, 7532). Still unexplained what those bytes are or why the declared sizes include them.
+- A relation of this kind did not hold for the other WDGL geometries across the archives when I tried it with a crude vertex lookup, so it is not a general rule.
+
+## 19. WDGL DFF -> PC DFF converter (`gtatool dff convert IN OUT pc`)
+- Target platform: PC, chosen because it is the best documented and DragonFF can read it back. Others are not written yet.
+- Copied unchanged: clump struct, frame list, material lists, atomics, clump extension, plugin chunks (e.g. night vertex colours 0x253F2F9). Rebuilt: geometry struct (flags recomputed: positions, textured+1 UV set, prelit, normals; native bit cleared), prelit colours, UVs (shorts divided by 512 as DragonFF reads them), triangles, morph target with a bounding sphere computed from the vertices, and a PC bin mesh (triangle lists per material, u32 indices).
+- Strips are expanded with the same winding as DragonFF; degenerate triangles are dropped. Rebuilt triangle counts equal each geometry header's count on all three gta_int files.
+- Declared sizes in the source are ignored; the walker follows the real end of each vertex buffer. Output sizes are exact, so the converted files pass `rw check` with 0 problems and 0 warnings (the sources overrun).
+- Checked with DragonFF on int_boxing07, range_main and int_rest_main: vertices, UVs, prelit colours, triangles (set, material, winding) and material counts are identical to the originals.
+- Not supported (reported as errors, not guessed): skinned geometry (bone attributes, plugin 0x116), geometry that is already PC style, truncated files. The extra-colour attribute (id 6) is not turned into a plugin chunk; an existing 0x253F2F9 chunk is copied.
+- NOT verified: that the game loads the output. Texture conversion is not done: the command lists the texture names the materials need (`texture needed:`), but no TXD is written.
+- Multi-geometry files (the cutscene vehicles) are handled by the same loop but have not been converted or checked yet.
+
+## 20. Priority is mobile: PC DFF -> mobile DFF (`gtatool dff convert IN OUT mobile`)
+- The user wants to build IMGs for mobile more than for PC, so the PC->mobile direction is the main one; 19 (mobile->PC) is kept as the check path.
+- Mobile layout written, copied from what shipped files do: geometry struct of 40 bytes (flags, triangle count, vertex count, 1 morph target, sphere, hasVertices 0, hasNormals 0; no inline triangles, UVs or colours), native chunk 0x510 = attribute table + one interleaved buffer, Bin Mesh 0x50E with u16 indices. Attributes: id 0 float x3 (offset 0); id 1 short x2 = UV x 512 (offset 12); id 2 signed byte x3 normalized, one padding byte (normals, only when the PC geometry has them); id 3 ubyte x4 normalized (prelit). Stride 20, or 24 when both normals and prelit exist.
+- Triangle lists (bin mesh flag 0, geometry strip bit clear): shipped files contain 531 of these (cutscene 509, gta_int 22), so lists are a form the game already ships. Strips are not generated.
+- Geometry flags written: native bit, 1 UV set (bits 16-23), positions, textured, prelit, normals, light/modulate copied from the source. The shipped flags have extra bits (0x200 and a 2-set count in vehicles) whose meaning is unknown and are not reproduced.
+- Sizes are written exact. Shipped files carry inflated sizes; we do not copy them, because the cause is unknown and exact sizes are what a normal RenderWare reader expects. The game has not been tested with either.
+- Only the first UV set is kept (warning). UVs outside +-64 are an error (short fixed point, 1/512). Skinned geometry, geometry with several morph targets, files not in library 0x1803FFFF, and files that are already mobile are rejected with an error.
+- Verified with DragonFF: mobile -> PC -> mobile on int_boxing07, range_main and int_rest_main gives identical vertices, UVs (1/512 exact), prelit colours and triangles (set, material, winding), material counts, and a readable atomic.
+- NOT verified: the game loads the output; normals (no gta_int sample has them, so the byte encoding follows DragonFF's reader and the cutscene attribute table only); vehicles/skinned models.
+
+## 21. player.zip (mobile, PS3, PC): mobile player models are standard skinned DFFs; PC names were shifted (name fix removed in 88)
+- mobile `player.img` (shared with PS3): 152 DFFs, each holding 3 clumps, all skinned (plugin 0x116), geometry stored inline in the usual PC way (struct of ~29 KB), NOT the WDGL native layout. So the WDGL layout is not used for these models, and `dff convert` rejects them (skin). Mobile skinned models need no conversion from PC to be readable by the same code as PC; what differs is shown below.
+- Comparing with `pc_player.img` after name correction: 146 of 152 mobile DFFs are byte-identical to the PC file of the same name. The 6 that differ are real edits: cowboy (214 vs 213 vertices), cs_hands (741 vs 230 vertices, 1164 vs 276 triangles), hands (739 vs 258, 1152 vs 300), neck (same geometry counts, flags 0x10076 vs 0x10036), torso and vest (401 vs 405 vertices). All six carry geometry flags 0x10076 where PC has 0x10036 (an added 0x40 bit).
+- The PC archive's directory names were shifted by one row against its data: every data run is as long as the NEXT row says. The tool detects this (>= 90% of sector counts match the next row and clearly more than match the own row), assigns each name to its own data (row k+1 -> data k, row 0 -> the last run), and warns. The earlier "zorromask.dff holds a TXD / zorro.txd holds a DFF" finding and the "data entry with no name = afro duplicate" were symptoms of this shift, not separate anomalies. One extra data run (an identical copy of afro) still has no name.
+- Consequence for `img rebuild` of a shifted file: the rebuilt archive carries the corrected names. It is therefore a different file from the one given; not tested in the game.
+- Texture databases: mobile `player.pvr.*` (256 px), PS3 `playerhi.ps3.*` (512 px). Entry names are `<txdname>_<texturename>` (e.g. `afro_face_afro`), with `affiliate=` for textures shared between TXDs. The PC TXD names were shifted in the same way, so matching PC textures to texdb entries needs the corrected names.
+- Not done: reading PC TXDs, converting textures to the PVR/PS3 formats, a game test.
+
+## 22. TXD reader, `texdb import-txd`, `gtacore` library
+- `txd::Read` decodes PC (D3D9) TXDs, level 0 only (8888/888/565/555/1555/4444/L8/A8L8/DXT1/3/5). Against the mobile player db: 346/347 non-affiliate textures hash-identical, 47 affiliates matched; only `jeansdenim_legs` differs (real difference).
+- `gtatool texdb import-txd DB.txt SRC.img|.txd OUTDIR [--dry-run] [--allow-resize]` never touches the original; writes via saveAs. Skips textures whose `img=` hash already matches and affiliates.
+- Size guard: when the TXD size differs from the db size (e.g. PS3 hi 512 px vs PC 256 px) the texture is skipped unless `--allow-resize`, so a db is never silently downsized.
+- Core (TextureDb, ImgArchive, RwChunks, DffConvert, TxdReader) is the static library `gtacore`; `gtatool` and the texdb GUI are separate programs.
+
+## 23. GtaToolGui: a GUI for gtatool in the look of MobileTexDBEditor
+- Separate program `GtaToolGui.exe` (apps/gui, target in apps/CMakeLists.txt, MSVC only like the editor). `MobileTexDBEditor` and `gtatool` are unchanged. The window code has no Win32: `GtaToolApp*.cpp` hold all UI and logic and only talk to a small `Platform` interface (dialogs, textures, PNG); `GtaToolGui_win32.cpp` implements it with Win32 + Direct3D 11 (copied from the editor's main.cpp), `gui/headless` implements it with scripted answers and a software rasteriser.
+- Same look: the theme (`ApplyTheme` is the editor's `applyBlackTheme`), menu bar, list left / preview middle / properties right / status line, dialogs without title bar, EN/RU switch. Not shared as code with main.cpp (that file is one translation unit with its own text table); a later cleanup could move the theme into a common header.
+- Opens .img, .txd, .dff and texture-database .txt (button, Ctrl+O, drag and drop, command line). Operations, all in memory until saved:
+  - IMG: list with size/type/check/state, TXD entries show their textures, DFF entries show RenderWare and WDGL findings; replace, add (bulk dialog), remove, extract, validate, DFF -> PC / mobile conversion (save as file, or replace the entry); Save writes `.bak` of the original once, Save As writes a new file. Saving asks first when unlisted sectors would be dropped or the directory had to be recovered (the `--force` cases of the CLI).
+  - TXD: textures and PNG export. DFF: check, WDGL info, conversion.
+  - Texture database: browse/preview, validate, PNG export, import from TXD/IMG through a plan dialog (the `--dry-run` list; sizes that differ are blocked unless "allow a different size"), Save / Save As. Editing (replace from image, add, delete) was added later, see section 29.
+- The bulk add/replace dialog uses the CLI's checks (`guiops::CheckForArchive`): name, RenderWare structure, top-level chunk type, chunk count; "allow a changed top-level chunk count" and "ignore check problems" are the `--allow-structure-change` and `--force` switches.
+- `ops` (core/src/Ops.cpp, formerly apps/gui/GuiOps.cpp) holds the checks that gtatool and GtaToolGui both use (`img validate`, `rw check`, replace/add checks) as functions that return data. Covered by tests/test_ops.cpp.
+- Verified on Linux with the headless harness (screens of every mode, add/replace/remove/save/reload round trips, texdb import and save, Russian) and with the unit tests. NOT verified: the Win32/Direct3D shell (GtaToolGui_win32.cpp) was written against the editor's code but not compiled or run here; real game files were not used (sample IMG/TXD/DFF/texdb are generated by the harness).
+- Not done: 3D view of DFF models, image-to-TXD, editing texture databases beyond TXD import, remembering window state.
+
+## 24. gta_int.img "broken" DFFs: nested sizes in mobile native geometry
+- The GUI/CLI flagged ~1200 of the 1967 gta_int.img DFFs (4855 warnings). They are not damaged: the outer clump matches the file, every vertex buffer lies inside the file with valid positions, but the nested size fields (the 0x510 chunk declares less than its attribute table + vertices*stride) do not describe the data, so a size-driven walk reads garbage.
+- `rw::Check` now moves those warnings into `Walk::notes` (one informational line) when the first chunk is a clump that fits the file and every native geometry is readable (`IsShippedNativeLayout`). Files with an unreadable buffer keep their warnings. Result: 163 -> 11 warnings; the remaining ones are the known overruns (UV-set rule, int_boxing07, range_main).
+- Not established: what the 64-72 bytes after the vertex buffer are (colour-like data) and why declared sizes are short; the game reads these files, so only the outer sizes are trusted here.
+
+## 25. DFF visualizer (`mesh::LoadDff`, `mesh::RenderSoftware`)
+- Core (`gtacore`): `DffMesh.h/.cpp` reads PC DFFs directly (struct triangles, first UV set, prelit, normals; computed when missing; frame transforms applied through atomics) and mobile WDGL DFFs through `convert::WdglToPc`. Skinned PC models show in bind pose. Camera: orbit (yaw/pitch), distance in model radii, pan, wireframe, back-face culling.
+- Rendering is a software rasteriser (z-buffer, perspective-correct UV, headlight), uploaded as an ordinary texture, so it works in the Win32 shell and the headless harness alike. Hardware rendering was deliberately left out for now (not needed yet); `Platform::renderModel` exists with a default of 0 = "no GPU path" so a Direct3D 11 version can be added without touching the app. When added, front faces are counter-clockwise on screen (checked: with software culling of area > 0 the outside of the bath shows).
+- Textures are not drawn yet (`TextureSet` is already part of the API; materials carry the lower-case texture name). Next: PC IMG = its own .txd, mobile = texdb .txt chosen by the user.
+- WdglToPc now drops a plugin chunk that runs past the end of the file with a warning (night vertex colours, 0x253F2F9, in gta_int.img); before, those ~1200 files failed to convert at all.
+- Checked on real files: player.img 152/152 models load; gta_int.img 1887/1901 (the 14 others start with chunk 0x2B, not a clump); cutscene.img 233/317 (84 are skinned mobile native geometry, which the converter does not support yet).
+
+## 26. Skinned models: how they work on mobile, reading and making them
+- Two kinds of skinned DFF exist in the mobile data. (a) Player and clothing models (`player.img`) are ordinary PC style skinned DFFs (skin plugin 0x116 with per-vertex data inside the chunk), byte-identical to PC for 146/152 files: no conversion is needed for them. (b) Cutscene models (`cutscene.img`, 84 files) are WDGL native geometry.
+- Native skin layout: the vertex buffer carries attribute 4 (bone weights, 4 x unsigned byte normalised, or unsigned short normalised in some files) and attribute 5 (bone indices, 4 x unsigned byte). The 0x116 chunk holds only `[struct sub header 12][platform u32 = 2][bone count u32][bone count x 16 floats]`, the inverse bind matrices (the 4th column is padding with garbage). The frame list keeps its 0x11E hierarchy plugin unchanged.
+- PC skin chunk (0x116): `[bones u8][used bones u8][max weights u8][pad]`, used bone list, 4 index bytes per vertex, 4 float weights per vertex, bone matrices (16 floats each), 12 zero bytes (no skin split data).
+- `WdglToPc` builds that chunk from the native data; `PcToWdgl` does the reverse (weights quantised to bytes whose sum is exactly 255, indices copied, matrices copied with the padding column set to 0,0,0,1).
+- Verified: all 84 skinned cutscene geometries converted to PC match DragonFF's reading of the mobile file (indices exact, bone count and matrices exact, weights equal). DragonFF divides unsigned short weights by 65435 instead of 65535 (a typo in its `unpack_attrib`), so for the ~10 files with ushort weights its numbers are 0.15% high; ours are right. Round trip mobile -> PC -> mobile: indices exact, weights within one byte step; `cs9mm` vertex buffer byte-identical.
+- Not verified: that the game accepts a generated skinned mobile file (no device test); skinned models are shown in bind pose only; skin split data is not produced.
+- Cutscene.img now loads 317/317 models in the viewer.
+
+## 27. `img create`, `--target`, platform preparation; top-level extension chunk; vehicle parts in the viewer
+- `convert::PrepareForTarget` decides from the data (never from names): `ClassifyDff` = not a model / PC / PC skinned (skin plugin in a geometry extension) / mobile native. Target PC: native -> PC. Target mobile: PC -> native, skinned PC stays PC style (the mobile player.img holds PC style skinned models) unless `--skinned native` (cutscene.img style). Non-DFF files are copied; a TXD for mobile gets a warning (textures live in the texdb).
+- `gtatool img create NEW.img FILE|FOLDER... --target pc|mobile [--skinned keep|native] [--force]`; `--target` also works on `img add` and `img replace`. Each conversion is printed with the textures the model needs.
+- Whether the mobile game accepts a PC style *unskinned* model, and whether mobile gta3.img (cars, props) is native like gta_int.img, is not verified: no such IMG has been seen. Native is the default for unskinned models because that is what every unskinned mobile model seen so far is.
+- Bug: the add/replace check reported "top-level chunk type 0x3 is not 0x10" for every DFF that ends with a top-level extension chunk (cars, many props). Now the first chunk must be the clump (or dictionary) and later top-level chunks may be extensions (0x03). Same fix in the GUI check.
+- Bug: `PcToWdgl` stripped trailing zero bytes before checking the clump size, so a PC file whose last data bytes were zero was refused ("claims more bytes"). An exact clump size is now trusted.
+- `WdglToPc`: when the mobile file ends before its atomics (gta_int.img `ammo_box_c2`), one atomic per geometry is created on frame 0 and an empty clump extension added, with a warning; before, the PC file had no atomic and would draw nothing.
+- Viewer: parts whose frame name ends in `_dam` or `_vlo` are not drawn (vehicles hold every part twice plus a very low detail body, which piled up). Not verified on a real car file.
+
+## 28. "clump claims N bytes more than stored" is the shipped layout, and the rule is now exact
+- The check compares the clump's size field with the bytes the IMG entry really holds (whole sectors, so padding is already counted); on well formed files (player.img, PC player IMG) it never fires, so the arithmetic is right. It fires on mobile native DFFs whose size fields were written for a different buffer than the one stored.
+- Exact rule, found by decoding int_boxing07 and range_main (previously "4 x vertices - 24, unexplained"): every native geometry declares its buffer as `4 + 24 x kinds + vertices x (12 + 4 x UV sets + 4 x prelit + 4 x normals)`, where kinds = 1 (positions) + (UV sets > 0) + prelit + normals, all taken from the geometry flags. The stored buffer has one UV pair only and may hold an extra colour attribute (id 6) with its own descriptor. Declared minus stored, summed over the geometries, equals the clump's excess: 21/21 cutscene.img files and 3/3 gta_int.img files (int_rest_main, int_boxing07, range_main) are now explained; before, 2 were not.
+- Messages now say "shipped layout, not damage". Severity stays Warning (a clump that claims more than it holds is unusual), but an explained one is a property of the original game files, and rebuilding the IMG keeps those bytes untouched.
+
+## 86. COL files in the 3D view (written between 28 and 29; was numbered 24 by mistake)
+- A COL file holds several collision models, each in its own local frame (near its origin), so the GUI shows one model at a time with a selector instead of stacking them.
+- `core/src/ColMesh.cpp` reads COL1, COL2 and COL3 models (port of INU_Core `core/col.py`, `read_col`): faces, box and sphere primitives (spheres as an icosahedron). Shadow mesh and face groups are not drawn. Triangle counts match the Python reader on gta3.img (lahills_1.col: 19 models, 6741 faces, 12 boxes).
+- The GUI opens standalone `.col` files and `.col` entries of an archive, shows them in the same 3D view as DFF models, and lists the model/face/box/sphere counts under "Collision".
+- Tests: tests/test_colmesh.cpp (COL1 box and face, non-COL input, truncated model).
+
+## 29. GtaToolGui replaces MobileTexDBEditor
+- GtaToolGui now does everything the editor did, so MobileTexDBEditor is obsolete (its code is left in place, unchanged). The last gap was editing a texture database:
+  - Replace (`Ctrl+R`): one image file through a dialog; with several textures selected, a folder of images named like the textures (`name.png/.jpg/.jpeg/.bmp`). Affiliates are never replaced; the message names the texture they use.
+  - Add (`Ctrl+I`) and dropping image files into the window: one batch dialog (same list as the TXD import). A file named like a texture replaces it, any other file is added; the size column shows `current > new *` when the resolution changes (allowed, as in the editor).
+  - A file named like an affiliate replaces the texture the affiliate uses (state "Via affiliate"). If two files target the same texture the one named exactly like it wins, the other is "Duplicate" (blocked). A dangling affiliate is "Blocked".
+  - Remove (`Del`): one or several textures, after a confirmation. Entries are only marked deleted until Save.
+  - png= / img= rows are written by `TextureDatabase::replace/add` (hash of the file bytes and of the pixels), as in the editor.
+- `Platform` got `loadImage` and `imageSize` (Win32: the imaging component through `imageio`; headless: uncompressed BMP only), so the app code still has no Win32.
+- The action buttons of a database wrap onto a second row; the footer reserves the height.
+- The command line tool has no image editing (no image decoder outside Windows); `texdb import-txd` stays the scripted route.
+- Verified with the headless harness (drop of mixed files, apply, Save in place with .bak files, `gtatool texdb validate` of the result, single / folder replace, affiliate refusal, delete, Russian). The Win32 shell was cross-compiled with mingw-w64 but not run.
+
+## 30. Parts list for DFF, model list for COL, explained overruns are notes
+- DFF: the viewer no longer decides what is hidden. Every atomic is a `mesh::Part` with a name (its frame name, else "geometry N") and a role (normal, `_dam` damaged, `_vlo` low detail); duplicates stay flagged. The right pane lists all parts with a checkbox (All / None / Default, Ctrl+click = show only that part). `RenderOptions::partVisible` carries the choice; empty means `DefaultVisibleParts` (normal and not overlapping). Damaged, low detail and overlapping parts start switched off but can be turned on.
+- COL: the previous/next arrows above the preview are gone; the right pane lists every collision model (name, faces, boxes, spheres) and a click shows it.
+- gta3.img (the mobile vehicle archive, 177 entries): 166 DFFs, all explained by the exact rule of decision 28 and all loadable. A clump whose excess equals the prediction is now a NOTE (Check column "ok", info line in the report, no warning count); an excess the rule cannot explain stays a warning. validate: gta3.img 0 problems / 0 warnings, cutscene.img 0 / 0.
+- Tree: the user's tree (ColMesh, duplicate-part detection, loadImage) replaced ours as the base; everything since decision 28 was applied on top of it.
+
+## 31. Mobile headers undercount the extra colour attribute; a file cut at its header size is salvaged (cn2_ringking.dff)
+Mobile native geometry stores a per-vertex extra colour (attribute id 6) in the vertex buffer, but the 0x510 size and every size above it
+(geometry, extension, geometry list, clump) are written as if it were not there: declared = 4 + 24*(kinds without id 6) + verts*(12+4+4).
+The real data is longer than the clump header says. In gta_int.img 1212 of 1887 DFFs are like this, and in every one the full data
+(night colours, atomics, clump extension) is present inside the IMG entry. Readers must follow the real layout and the IMG entry size,
+never cut a file at its clump size.
+cn2_ringking.dff as received is exactly 12 + clump size = 17877 bytes, i.e. it was cut at the header by whatever extracted it; the
+real file is 17877 + 2240 (1332 + 908, the two undercounts) = 20117 bytes (10 sectors). Geometry 1 reads exactly by the real layout
+(buffer 327*24, night colours 4 + 327*4, mesh extension, 2dfx, then geometry 2 at the expected byte). For such cut files the converter
+keeps the stored vertices of the last geometry, drops triangles that need the rest, creates atomics and warns. Re-extracting the entry
+from the IMG with a tool that uses the IMG directory size gives the complete file.
+
+## 32. MobileTexDBEditor removed
+GtaToolGui covers every function of the old editor, so its program (src/main.cpp), its build (the root CMakeLists.txt built only
+MobileTexDBEditor.exe) and demo.jpg were deleted. TextureDb (gtatool texdb, the GUI's database view) and ImageIO (GUI image import /
+png export) stay in the core. The root CMakeLists.txt now builds tools/ (gtatool everywhere, GtaToolGui on Windows) and, with
+-DGTATOOLS_TESTS=ON, the tests; CMakePresets.json gained a "linux" preset. The README describes gtatool and GtaToolGui and keeps the
+texture database notes.
+
+## 33. UV sets are counted at their real size in the overrun rule (sandking.dff)
+sandking.dff (gta3.img) was the only file whose clump overrun (11516 bytes) the rule did not explain. 34 of its 35 geometries follow
+the rule; the one at byte 129264 (1204 vertices, flags 0x01010476) stores its UVs as floats (8 bytes a set, stride 24) and its declared
+size counts them at that size (4 + 72 + 1204 x 24 = 28972 = the stored buffer). The rule assumed 4 bytes a set, predicted less than the
+buffer and gave up. It now takes the UV set size from the UV attribute descriptor (short pair 4, float pair 8); the predicted overrun
+is then 11516, exact. The file itself was always read and converted correctly.
+
+## 34. A PC model's TXD is named by the IDE, not by the model
+
+- `countryW.ide` (game data/maps/country/): `17471, cuntybitx, cuntwlandse, 299, 0`. The model `cuntybitx.dff` (in models/gta3.img) uses the dictionary `cuntwlandse.txd`, which is also in models/gta3.img. No `cuntybitx.txd` exists anywhere in the install, so a lookup by the model's own name finds nothing.
+- So the TXD for a PC DFF is found in two steps: the IDE gives the dictionary name (object sections objs, tobj, weap, cars, peds, anim; the third field after the id and the model), then the dictionary is looked for in the archives that may hold it. The archives are read by directory and one entry at a time (gta3.img is 937 MB), never loaded whole.
+- Implemented in `core/src/TxdLookup.cpp` (IdeMap, FindTxd, UsedTextures) and `img::ReadDirectory` / `img::ReadEntry`; `gtatool dff textures` and GtaToolGui's Textures menu use them. Checked on the game install: `gtatool dff textures "gta3 extraido/cuntybitx.dff" --txd-img gta3.img` reports 12 textures, all found.
+- Tests: tests/test_txdlookup.cpp (IDE sections, first entry wins, IMG lookup, unreadable archives, texture check).
+
+## 35. PVRTC 4bpp records are RLE-coded in 16-byte units
+- `texdb` PVRTC 4bpp records (encoding 0x8C02) keep the RLE flag in the record header (`rle` != 0 in 739 of the 773 textures in gta3.txt),
+  but the flag value does not say which stream is raw. The RLE unit has to be 16 bytes (two 64-bit PVRTC blocks). With the 8-byte unit
+  used before, the decoded blocks were noise (mean error 22.5 against DXT); with 16 the mean is 6.9 over 773 textures (ETC1 8.4).
+- Checked on `711doors1` and `creme128` (gta3.txt): the same mean with the Python decoder pasted by the owner, a port of it in C++, and
+  the Rust crate `texture2ddecoder` 0.1.2 (`decode_pvrtc_4bpp`) on the same dump, so the remaining error is not in the decoder.
+- Still wrong: about 40 cut-out and fence textures (sjmfnce, metfence2_64HV, ...) have errors above 20. Turning off the transparent
+  table (10.4) or the punch-through rule (9.8) makes the mean worse, so those rules stay. 4bpp stays visible (owner decision).
+- 2bpp is still refused. It has not been tested with the 16-byte unit.
+- The PowerVR Native_SDK repository has no PVRTC decoder (checked from the repository pages, not the PVRTexLib source).
+
+## 36. PVRTC 2bpp decodes; its RLE unit is 32 bytes
+- The 2bpp decoder is `core/src/PvrtcDecode2bpp.cpp`. The block rules (direct mode, the H/V/H&V interpolated modes selected by colour A
+  bit 0, the 8x4 word layout and the quadrant mapping) were read from the 2bpp path of Imagination's `PVRTDecompress.cpp` (MIT, in the
+  PowerVR Native SDK, `framework/PVRCore/texture/PVRTDecompress.cpp`). The code is a new implementation written for this project, not a
+  copy of that file. Its output is bit-exact with an earlier direct port of the reference on all 6915 2bpp textures in gta3.txt (FNV-1a
+  hash comparison). The file credits the reference at the top; its MIT licence text, once removed at the owner's request, is back since entry 97 (the project is now published).
+  The 4bpp decoder in `TextureDb.cpp` is still our own.
+- The RLE unit for 2bpp is 32 bytes. Found by testing the RLE-coded 2bpp records (293 of 6908) against DXT: unit 8 gives mean 26.9,
+  16 gives 20.5, 32 gives 2.9. Records with `rle=0` are raw and do not depend on the unit. Across all 2bpp textures the mean error is
+  3.96 over 6915 textures, with one above 20 (the direct-mode-only decoder gave 8.6 with 245 above 20).
+- The 4bpp unit stays 16 bytes: with 32 the 4bpp mean is 24.5 (16 gives 7.0), so each format has its own unit size.
+- Tested: `tests/test_pvrtc2.cpp` (direct modulation 0 and 1, truncated payload). Not tested in the game.
+
+## 37. Row properties in the .txt databases: the full set, and what the editor shows
+- Surveyed all 16 texdb `.txt` files (Android and PS3, 33,660 lines, every row including affiliates and the `cat=`/`defaultformat=`
+  header lines). Keys on texture rows: flags written as `key=1` (camnorm 212 rows, decalz 222, forcez 14, hassibling 2278 incl.
+  affiliates, noalphatest 50, streammode 520); `mipmode=0` (430 rows; absence means 1); numbers `alphamode` (1, 2), `detailtile`
+  (11 values 20..250), `format` (1, 3, 4, 6, 7, 8), `hasdetail` and `isdetail` (1..14). Plus `affiliate=` (string, not editable).
+- Not present in any game `.txt`: `category id` and `hasbias`, which the external TXD tool shows. Not added: their meaning and
+  storage key are unknown. Also not present: the `txtgrass0_1` example from that tool.
+- What the editor does: `texdb::textureProperties()` lists the keys above (flags as on/off, numbers with a select box of the
+  observed values). Flags are written as `key=1`; off removes the key, except `mipmode`, which is written as `mipmode=0`.
+- The meanings of the numeric keys (format, detailtile, hasdetail, isdetail) are not known from the files. The editor shows the
+  numbers as they are in the database.
+- Tested: `Properties_*` in tests/test_texdb.cpp (round trip keeps the other keys and their order).
+- Checked on every row of the 16 files (33,644 entries, affiliates included): each known property was read and written back, and
+  no row changed. No key on any row is outside the editor's list.
+- The editor: side panel "Properties" button, Entry > Properties, and a Properties column in the import/add batch for new textures
+  (the values are written when the batch is applied). Headless screenshots of the popup were checked; the batch apply and
+  the OK on an existing row were not run end to end in the GUI.
+- Searched the original game files for `hasbias`, `catid`, `category` and `txtgrass`: none found in the Android OBBs (main and
+  patch, including every texdb text inside them), the PC ISO, the Android and PS3 folders, or the Steam PC install. `camnorm` and
+  `decalz` are in the official OBB texts, so the keys the editor shows come from the game. The OBBs contain no native library
+  (libGTASA.so is in the APK, which is not here), so whether the engine parses `hasbias` or `category id` is not decided yet.
+
+## 38. Encodings in the game's texdb .dat files, and the per-texture store format
+- Record encoding words counted in the game's own .dat files (record headers walked from the first record):
+  mobile.pvr.dat 0x8033 x182, 0x8363 x15; mobile.dxt.dat 0x83F3 x182, 0x83F0 x15; gta_int.pvr.dat 0x8C01 x2193, 0x8C02 x245,
+  0x1401 x5; gta3.pvr.dat 0x8C01 x9184, 0x8C02 x784, 0x8363 x145, 0x8033 x45, 0x190A x2; gta3.etc.dat 0x8D64 x9184, 0x8033 x740,
+  0x8363 x146, 0x8034 x88, 0x190A x2; txd.pvr.dat 0x8C02 x239, 0x8033 x147, 0x8C01 x139, 0x8363 x7, 0x83F0 x5, 0x83F3 x1, 0x1401 x1.
+- So the game's "uncompressed" records are RGBA4444 (0x8033), RGB565 (0x8363) and RGBA5551 (0x8034); RGBA8888 (0x1401) is rare.
+  Records of different encodings sit side by side in one .dat, so each texture carries its own encoding word.
+- The `.unc.tmb` files hold only the small mip: mobile.unc.tmb 0x1401 (1x1) x197; gta_int.unc.tmb 0x8033 x245, 0x8363 x2193,
+  0x1401 x5. No `.unc.dat` exists in any folder.
+- The editor can store a texture as Auto (raw RGBA8888 on the mobile files, DXT on PS3/Xbox 360 as before), RGBA8888, RGBA4444,
+  DXT1 or DXT5. ETC1, PVRTC and RGB565/RGBA5551 encoders are not written yet, so they are not offered.
+- Whether the engine loads raw RGBA8888 or 4444 records of a full-size texture is not checked in game.
+- Tested: `StoreAs_*` in tests/test_texdb.cpp (the chosen encoding word is written and reads back).
+
+## 39. Model textures on mobile and PS3 come from the texdb folders
+- The mobile and PS3 games have no TXD files for models. Their textures are the entries of the texture databases:
+  `<game>/texdb/<name>/<name>.txt` (with its .dat/.toc), next to the archives `<game>/texdb/<name>.img` (seen in
+  android\gtasa\texdb and ps3\PS3_GAME\USRDIR\texdb, the same layout on both).
+- So a model's material names are looked up by name, case-insensitively, in the databases. The database named like the
+  archive the model came from (gta3.img -> gta3.txt) is tried first, then the others by name. The first one that holds a
+  name wins. The source of each texture is shown in the viewer and by `gtatool dff textures`.
+- The lookup only runs when no TXD is found (PC models keep the IDE -> TXD path, DECISIONS 34).
+- Tested: `TexdbLookup_*` in tests/test_texdb.cpp. Checked by hand on ammo_box_c2.dff (gta_int.img) and bbb_lr_slv1.dff
+  (gta3.img) through a junction to the real texdb folder: all textures found and drawn in the viewer.
+- Not checked: PS3 DFFs (the folder layout matches, but no PS3 model was opened), and no cache of the opened databases
+  yet, so each model selection opens its databases again.
+
+## 40. Mobile/PS3 database images are shown as stored (the flip described below was removed)
+- Superseded: the owner compared mobile mecgrl2 (PVR and DXT) as stored and flipped with the model. As stored is right for
+  both records, so `TexturesFromDatabases` no longer flips rows. crogrl1 (mobile) is wrong both as stored and flipped; its
+  cause is still open. The evidence below is kept as history.
+- The texdb images decode top row first (the PNG from `texdb export` is upright). Mobile model UVs use V = 0 at the bottom.
+  Shown on crogrl1.dff (gta3.img) with its texture CROGRL1 (gta3.txt, 128x256 row): without the flip the head samples the
+  black waistcoat and the arms the white hands; with the flip the woman's face is on the head and the skin, hair and
+  clothes land where they belong.
+- So `TexturesFromDatabases` flips the rows of every loaded texture. The shared renderer and the PC TXD path are unchanged
+  (PC textures keep their own convention).
+- Tested: `TexdbLookup_TextureComesFromTheDatabaseBesideTheArchive` checks the first loaded row equals the last decoded row.
+- Not checked: PS3 models; the PVR copy of CROGRL1 is 256x256 while the DXT and ETC copies and the .txt row are 128x256,
+  so the viewer uses the DXT copy (first platform in the database), which renders correctly.
+- Check against the PC copy of the same texture: MECGRL2 exists in the mobile gta3.txt (128x256, exported as PNG) and in the
+  PC mecgrl2.txd (128x256). Mean absolute pixel difference (every second pixel): unflipped 74.1, V-flipped 53.8,
+  H-flipped 72.2, both flipped 69.1. So the mobile texdb rows are stored bottom-up relative to the PC TXD. The PC path
+  needs no flip. DragonFF (Blender importer) confirms the PC convention: TXD row 0 is the top, and DFF V = 0 is the top
+  (it imports V as 1 - v for Blender's bottom-left origin). Source: github.com/Parik27/DragonFF (ops/dff_importer.py, txd_importer.py).
+- megrl2.dff in the PC gta3.img does not exist; the file is mecgrl2.dff (Michelle). A Liberty City fix mod reports that
+  Rockstar's Michelle texture is flipped in the original game, so the PC view is the stored data and may keep that flaw.
+
+## 41. Viewer uses the PVR record of a mobile texture when there is one
+- crogrl1's UVs cover the whole 0-1 square. The PVR record is 256x256; the DXT and ETC records and the .txt row are
+  128x256 (the DXT record's header and stored size both match 128x256, so it is not cut short). Stretching the 128x256
+  image over the square would squeeze it sideways.
+- So `TexturesFromDatabases` decodes the PVR record first and falls back to the first platform that decodes.
+- Tested: `TexdbLookup_PvrRecordIsPreferred` (the loaded image is the PVR one). Not checked in game or on a PowerVR device.
+- Open: whether the game itself shows the 256x256 PVR copy on a PowerVR device; the DXT/ETC copies are not changed.
+
+## 42. (Superseded by 43 and 40) Texture orientation: PC TXD and mobile texdb were both shown flipped
+- PC: superseded by 43. The PC textures are shown as stored (no flip), except the ones named in
+  `kPcTexturesFlippedInGame` (TxdLookup.cpp).
+
+## 43. PC textures are shown as stored; mecgrl2 is the one the game draws upside down
+- A survey of 24 PC character models (sheets rendered with and without the V flip, judged by the owner): the unflipped
+  render was right for every model except mecgrl2, and the two-texture models (bmycr, bmydrug, wfyst) could not be
+  judged because the survey renderer loads one texture.
+- mecgrl1, mecgrl2 and mecgrl3 have identical UV layouts (head at V about 0.07), and the owner says mecgrl1 and mecgrl3 are
+  right unflipped. The TXD headers of mecgrl2, crogrl2 and crogrl3 are identical except for the name. So mecgrl2's
+  texture image itself is stored upside down, and the game draws it that way too (the owner confirmed).
+- So `TexturesOf` shows PC textures as stored and flips only the names in `kPcTexturesFlippedInGame` (mecgrl2).
+  No general rule has been found; a model whose texture is flipped in the game needs its name added there.
+- Open: the two-texture models (bmycr, bmydrug, wfyst) are not checked; the viewer's per-model flip has not been tried on
+  other PC models.
+- Mobile (corrected later, see 40): the owner compared mobile MECGRL2 (PVR and DXT) as stored and flipped with the model, and
+  as stored is right. Database textures are not flipped; only the PC names in `PC_TEXTURES_FLIPPED_IN_GAME` are.
+- crogrl1 and crogrl2 (mobile) are wrong in the game files themselves (44).
+
+## 44. Mobile crogrl1 and crogrl2 are bugged in the game files, not in the viewer
+- The owner found that both mobile models look wrong in the game's own files: as stored and flipped, both textures and
+  the models disagree, so no orientation fixes them. The geometry parses cleanly (no RW warnings), and both texdb records
+  are 128x256 like mecgrl2's. They stay as stored; the viewer is not changed for them.
+- Open for a later check: the PC crogrl2 texture looked right on the survey sheet, so only the mobile files are affected.
+
+## 45. PC to mobile: UVs outside the fixed-point range are written as floats
+- The mobile UV attribute is a short pair in 1/512 units, so it only holds -64..64. Some PC geometries (in the gta3 models
+  that failed batch conversion with "does not fit the mobile fixed-point format") have larger UVs (texture tiling).
+- Such a geometry now gets a float UV attribute (descriptor type 0, 2 components, 8 bytes a vertex). The descriptor table
+  already allows this; the game's format is not changed. The writer warns "UVs outside +-64 stored as float".
+- Geometries with UVs in range are written as before (short pair, 4 bytes a vertex).
+- Tested: `Convert_PcToMobileStoresOutOfRangeUvsAsFloatAndReadsThemBack` (value 100.0 survives the trip back to PC).
+- Open: not verified in the game; a PS3 build with float UVs has not been run.
+
+## 46. Text .dat files share no layout, so they are edited as lines and values
+- Surveyed the Android, PS2 and PS3 data folders: tables split by tabs, spaces or commas, keyword sections
+  (carcols.dat, carmods.dat, shopping.dat), prefix row types (weapon.dat), and long numeric rows (water.dat).
+- object.dat has rows with a missing comma ("20.0<tabs>0.99"), so values split on commas AND whitespace.
+- Comment marks: '#', ';', "//" anywhere; '*' only at the start of a line (object.dat).
+- Most files are CRLF; colorcycle.dat and water.dat are LF; several have no final newline. weapon.dat uses the
+  single byte 0xA3 as a row prefix. So the reader keeps every byte and an edit rewrites only the changed values.
+- The CSV carries a hash of the original, so it cannot be applied to a different version of the file.
+- A number rewritten in another form (0.00000 -> 0) is not a change: spreadsheets do that on save. A ';' delimiter and
+  a UTF-8 BOM are accepted for the same reason.
+- Binary files with the .dat extension (paths/ROADBLOX.DAT, audio/CONFIG) are refused.
+- Tests: tests/test_dat.cpp. Open: edited files have not been tested in the game.
+
+## 47. The Rust port keeps Dear ImGui and the C++ behaviour
+- The GUI library stayed (Dear ImGui, through imgui-sys 1.89.2), so the design carries over; the Win32 + D3D11 shell is
+  written against the `windows` crate. imgui-sys has no backends, so the draw-list renderer and input are our own.
+- A file dialog runs its own message loop in the middle of a frame, so the window procedure only records drops, close
+  and resize; the main loop applies them.
+- Parity was checked against the C++ build: command line output over 60 commands, DFF conversion bytes on real vehicle
+  and ped files, and headless GUI screenshots and saved files.
+- Open: PVRTC/ETC1/565 decoding was not compared against the C++ decoders on real files; the real window's file
+  dialogs, drag and drop and unsaved-changes prompt were not exercised.
+- Tests: rust/crates/gtacore/tests and the unit tests beside dat.rs, img.rs and pvrtc2.rs.
+
+## 48. Android and PS3 keep the IDE files beside texdb, not beside models
+- PS3 USRDIR/texdb/gta_int.img and USRDIR/data/maps/interior/props.ide (same on Android): `2054, CJ_CAPT_HAT, CJ_AMMO`.
+  The lookup only knew `models`, so cj_capt_hat.dff was reported as using cj_capt_hat.txd.
+- The data folder is now the sibling of `models`, or of `texdb` when there is no `models` folder above the file.
+- Rust version only (the C++ tree is no longer changed).
+- Test: game_data_folder_is_beside_texdb in rust/crates/gtacore/tests/txdlookup.rs.
+
+## 49. An entry is only trimmed when what is removed is zeros (gta_int.img, mobile)
+- `exact_bytes` cut an entry where the last top-level chunk ended. For the mobile files of entry 31 that is before the end of the data, so loading, extracting and batch conversion lost night colours, atomics and sometimes vertices: about 12,000 of the 15,300 Android and PS3 DFFs were affected.
+- Now the cut happens only when every byte after that point is zero; otherwise the whole entry (sector size) is kept.
+- Test: `exact_bytes_keeps_data_past_the_clump_size` in rust/crates/gtacore/tests/img.rs. The C++ tree still has the old behaviour.
+
+## 50. A DFF can start with a UV animation dictionary (sfw_waterfall.dff, chinafurn1.dff)
+- 25 mobile DFFs in gta3.img and gta_int.img (water, neon signs, lawns) have chunk 0x2B before the clump. The converters and the classifier asked for the clump at byte 0, so these could not be viewed or converted.
+- Now leading 0x2B chunks are skipped and copied unchanged in front of the converted clump. The archive replace/add check and the mobile layout note accept them too (the latter silenced two false warnings, chinafurn1.dff and tr_man_glass.dff).
+- Test: `uv_animation_dictionary_before_the_clump` in rust/crates/gtacore/tests/model.rs.
+
+## 51. A breakable plugin can declare only its header (aw_streettree1.dff)
+- In aw_streettree1.dff and aw_streettree2.dff (mobile gta3.img) chunk 0x253F2FD declares 52 bytes and the vertex, triangle and material arrays follow it. The next geometry was therefore not found.
+- When no chunk header follows the declared size, the length is taken from the counts: 56 + 24 per vertex + 8 per triangle + 76 per material. Both geometries of that file then end exactly on the next chunk. The PC output gets the real size.
+- Test: `breakable_plugin_that_declares_only_its_header` in rust/crates/gtacore/tests/model.rs.
+
+## 52. Textures can come from a parent dictionary or vehicle.txd (PC)
+- IDE `txdp` sections give a TXD a parent ("child, parent"), and cars also use models/generic/vehicle.txd. Textures the model's own TXD lacks are now looked up there, parents first.
+- There is no generic.txd fallback: the install has no such file and default.dat has its TEXDICTION line commented out.
+- Test: `textures_come_from_parents_and_vehicle_txd` in rust/crates/gtacore/tests/txdlookup.rs.
+
+## 53. An explained clump overrun is reported nowhere (mrwhoop.dff, PS3)
+- `img validate` already treated it as information, but `rw check`, the properties panel and the replace/add check still called it a problem. All of them now accept it.
+
+## 54. Vehicle paint comes from carcols.dat (mrwhoop.dff)
+- Paintable materials carry marker colours: 60,255,0 first, 255,0,175 second, 0,255,255 third, 255,0,255 fourth. Light materials use 255,175,0 / 0,255,200 / 185,255,0 / 255,60,0.
+- data/carcols.dat has the colour table (`col`) and per-model combinations (`car`, pairs; `car4`, fours). The GUI preview applies the first one by default; "None" shows the markers. Files are never changed.
+- Tests: rust/crates/gtacore/tests/carcols.rs.
+
+## 55. The txd database is searched right after the model's own (mrwhoop.dff, PS3)
+- vehiclegeneric256 and other car textures are in both texdb/cutscene and texdb/txd, and cutscene won only by sorting first. The txd database holds the shared vehicle textures (also vehiclescratch64, which cutscene lacks), so it now comes before the others. This is inferred from the contents, not checked against the game.
+- Test: `texture_databases_are_searched_own_then_txd_then_by_name` in rust/crates/gtacore/tests/txdlookup.rs.
+
+## 56. Some PC dictionaries are Direct3D 8 (wheels.txd, misc.txd, outro.txd)
+- The native texture header has platform 8. The layout is that of platform 9, except that the format field holds "has alpha" and the last header byte is the DXT number (0 = not compressed, format from raster flags & 0x0F00).
+- wheels.txd and misc.txd are DXT1; outro.txd is a palette image, read by the existing palette code.
+- Test: `direct3d_8_textures_are_read` in rust/crates/gtacore/tests/txdlookup.rs.
+
+## 57. The preview can show night vertex colours; mobile attribute 6 repeats them
+- Night colours are plugin 0x253F2F9 in the geometry extension: u32 (zero = none), then RGBA per vertex. The preview has a "Night colours" checkbox when a model has them; files are not changed.
+- In 374 sampled Android models (gta3.img, gta_int.img, cn2_ringking.dff among those requested) the extra colour attribute (id 6) of the vertex buffer equalled that chunk byte for byte in all 320 geometries that had it, so the converter keeps copying the chunk.
+- Test: `night_colours_can_be_shown_instead_of_day_colours` in rust/crates/gtacore/tests/model.rs.
+
+## 58. No note for the explained size overrun
+- Entries 28, 33 and 53 showed a note for mobile clumps whose declared size the geometry flags explain (260 entries in each of the Android and PS3 sets, csbobcat92.dff among them). The owner asked to drop it: `img validate`, `rw check` and the GUI now say nothing about such a file. An unexplained overrun is still a warning.
+- Test: `a_healthy_mobile_archive_says_nothing_about_sizes` in rust/crates/gtacore/tests/model.rs.
+
+## 59. PS3 models\MINFO.BIN matches DFF entries by position; it blocks added IMG entries
+- Superseded in part by 64: gtatool now makes the file again, so it no longer has to be removed.
+- `PS3_GAME/USRDIR/models/MINFO.BIN` (41100 bytes, 20550 little-endian u16) holds one model id per DFF entry, in the order the game
+  reads the archive directories (0xFFFF = no model info). Read from EBOOT.ELF: directory loader 0x3eacfc, cache load 0x2a48c4,
+  sequential read 0x2a4c5c. The name is only used to check the id, so one added DFF makes every later one look unknown, and those
+  go into a 550-slot list ("Too many objects without modelinfo structures").
+- Without the file the game looks models up by name. Confirmed on RPCS3: with MINFO.BIN renamed, an added entry in gta3.img no
+  longer crashes the game (before, any added file did).
+- (At the time) rename or remove it after changing which DFF entries the archives hold; no tool code handled the file yet.
+- Not explained: removing entries did not crash even with the file present.
+
+## 60. PC to mobile takes triangle materials from the bin mesh when the struct disagrees
+- miku.dff (a PC skin mod): all 3941 triangles of the geometry struct have material 0, while the bin mesh (0x50E, u32 indices)
+  splits them into materials 0..3. The converter read only the struct, so the mobile file drew everything with the first texture.
+- The game draws from the bin mesh. When its set of materials differs from the struct's, its triangles are used.
+- Fixed in the Rust tool only (owner works in rust/); the C++ DffConvert still has the old behaviour.
+- Test: `pc_to_mobile_takes_materials_from_the_bin_mesh`.
+
+## 61. PS3 `.obb.idx` / `.zip.idx`
+- PS3Data.obb, PS3DataMain.obb, PS3DataText.zip and PS3DataText2.zip (disc) are zips with every entry stored. Beside each,
+  `NAME.idx`: u32 count, then per file u32 data offset, u32 size, u16 name length, name; little-endian, no folder entries
+  (PS3DataMain.obb has one, `audio/CONFIG/`, left out), sorted by name ignoring case.
+- EBOOT.ELF 0x194acc: with an `.idx` it loads it as it is (no sort, no size or count check; the file search compares ignoring
+  case). Without one it walks the zip's local headers itself, skips folders and sorts. No size of an `.obb`, `.zip` or `.idx`
+  was found as a constant in the executable (scripts/tools/obbrefs.py in the Ghidra folder).
+- Archives are searched in the order DataText, DataText2, Data, DataMain (0x33cee8, 0x196f90).
+- 182 files are stored in two or three of the archives (all copies identical on the disc), so a change must go into every
+  copy. `gtatool game pack` does that, makes `models/MINFO.BIN` anew (entry 64) and writes the `.idx` of each rewritten
+  archive. Tests: `crates/gtatool/tests/game.rs`.
+- Rust only (`gtatool obb idx|check`, `gtatool game`).
+
+## 62. Renaming the textures a DFF asks for
+- The name is the first string (0x02) of a material's Texture chunk (0x06). A new name changes that string chunk's length and
+  the declared size of every chunk around it by the same amount, never recomputing them (mobile sizes are not exact).
+- The result is loaded again and refused if names, triangle or vertex counts differ from what is expected. MatFX and specular
+  map names are left alone. miku.dff on PS3 finds its textures by these names in the texture database.
+- Test: `renaming_a_texture_changes_only_the_name`.
+
+## 63. (Removed in 87) GUI game folder session (owner's request)
+- Choosing the folder unpacks everything into `<USRDIR>.gtatool-work`; closing the program packs saved changes into
+  `<USRDIR>.gtatool-new`, moves the rewritten archives and `.idx` into the folder (first replaced copy kept as `.orig`) and
+  removes both. No saved change: nothing is written. A work folder left by a crash is reused. Test: `zipidx::tests::index_lists_files_sorted_ignoring_case`.
+
+## 64. Making MINFO.BIN again
+- Contents: for each DFF entry of `texdb/gta3.img`, `texdb/gta_int.img`, `texdb/cutscene.img`, in that order and in directory
+  order, the id that the IDE files named in `default.dat`/`gta.dat` give the name (sections objs, tobj, anim, peds, cars, weap,
+  hier), or 0xFFFF; zeros up to 20550. `player.img` is not counted. Built this way from the stock PS3 folder it is identical to
+  the shipped file.
+- The game (0x3eacfc, 0x2a3a70) takes the next id for each DFF and checks only that the model at that id has this name. If not,
+  the file counts as no model, with no search by name; so one added or removed entry spoils everything after it.
+- `game pack` and the GUI make it from what is packed; if an IDE list or image is missing it is left out as before.
+  A loose folder needs `game minfo` again after DFF entries or IDE model lines change.
+- Not covered: further IMG lines in gta.dat that hold DFF files. Not yet checked in the game: loading with a remade file.
+- Test: `minfo_follows_the_images`.
+
+## 65. Only the Rust code is kept
+
+- 2026-12-05, on the owner's order: the C++ tree (apps, core, vendor, tests, CMake files, CI workflow) was removed and the
+  contents of rust/ moved to the top folder. Earlier entries keep their C++ paths.
+- Copy of the folder as it was (without build outputs): ..\gtatools-src-backup.zip. The reports folder moved to
+  ..\gtatools-reports.
+
+## 87. No game folder window, no separate beta builds (owner's request; written after 65, was numbered 66 by mistake)
+
+- The GUI window of entry 63 was removed (with its skin.txt writer); the owner did not find it useful. The command line
+  keeps `game` and `obb`. Renaming the textures a model asks for stays in the GUI.
+- `beta/` was deleted; the programs are built from the one source into `target/release`.
+
+## 66. PS2 TXD and native DFF (read only)
+- TXD platform "PS2\0": all 3991 TXDs of the PS2 gta3, gta_int, player and cutscene images open. Level 0 and the palette sit
+  behind 80 byte GIF packets; swizzled when the packet's TRXREG is half the size; 8 bit palettes swap index bits 3 and 4;
+  alpha 128 = opaque. weemap.txd shows the layout.
+- DFF platform 4: per material split a DMA chain of VIF unpacks. ITOP is the real vertex count (blocks are padded).
+  Strips restart per batch; position w bit 15 = no triangle. Positions / 128 when prelit, else / 1024; UV / 4096.
+  Skin: low 10 bits of each weight = (bone + 1) * 4. bridge_1.dff converts to its declared 187 vertices, 112 triangles.
+- 15185 of 15188 PS2 DFFs convert; int_boxing07.dff style files with 3 UV sets are refused.
+- Reference read for the rules: DragonFF (GPL) and librw (MIT); the code here is written from the format rules.
+- Not checked: skin weights, normals and night colours against the PC files; no converted file was tried in a game.
+
+## 67. import-txd matches rows by texture name too
+- gta3.txt names rows by texture alone; matching only txd_texture added 25785 rows in a dry run with the PS2 gta3.img.
+- txd_texture is tried first, then the texture name. A row wanted by differing images is skipped. When most matches are by
+  plain name, unknown textures are not added. `texdb compare` writes a CSV of the same relations.
+
+## 68. Small PS2 textures are padded before swizzling
+- hud.txd radar_gangG (16x16, 4 bit) uploads 16x8: its storage is 32x16. The storage size is twice TRXREG; decode there and
+  crop. Before this they were read as linear and looked like noise.
+- ld_chat.txd dpad_lr has a 1555 palette (raster format 0x24104), now read.
+
+## 69. COL, IFP and binary IPL replacing an IMG entry are checked against it (gtacore::adapt)
+- COL, IFP and binary IPL replacing an IMG entry are checked against it (gtacore::adapt): PS2 style collision is merged (entry order and model ids; a model is taken from the file only when bounds or counts differ), missing animations are kept from the entry, an IPL with a different object count is reported as a problem. Not tested in-game.
+
+## 70. (Made optional in 89) Saving gta3.img, gta_int.img or cutscene.img inside a game's texdb folder (GUI, and CLI 
+- Saving gta3.img, gta_int.img or cutscene.img inside a game's texdb folder (GUI, and CLI img replace/add/remove) makes models/MINFO.BIN anew; the first previous one is kept as MINFO.BIN.bak. Elsewhere, or without an existing MINFO.BIN, nothing happens.
+
+## 71. gtacore::ps3import (CLI game import, GUI Tools menu)
+- gtacore::ps3import (CLI game import, GUI Tools menu): DFF/COL/IFP/DAT replace same-named IMG entries, IPL and new files are skipped, TXD textures go to the texdb rows (same size only), textures the imported models need and no database has are added from the sources. Plan first, .bak on apply. Not tested in-game.
+
+## 72. Replaced and added textures on PS3/360 databases are written with a mip chain down to 1x1 
+- Replaced and added textures on PS3/360 databases are written with a mip chain down to 1x1 (as the originals are), and rows no longer get mipmode=0 there. Before, a row edited back to mipmode=1 described a chain that was not in the record. Other platforms unchanged. Not tested in-game.
+
+## 73. Replacing a texture adds alphamode=2 to a row that has none only when the new image has 
+- Replacing a texture adds alphamode=2 to a row that has none only when the new image has transparency; before, every replaced opaque row became an alpha row.
+
+## 74. The PS3 import can take textures whose size differs from the row's (CLI `--allow-resize`, 
+- The PS3 import can take textures whose size differs from the row's (CLI `--allow-resize`, GUI "textures of any size"); the row gets the source's size. Off by default. Not tested in-game.
+
+## 75. PC/PS2 to mobile
+- PC/PS2 to mobile: a model with night colours (plugin 0x253F2F9) gets them as vertex attribute 6 too, and the sizes of the native chunk and its parents are declared without it (24 + 4 x vertices short), as in the PS3 originals. Without it converted models were wrongly lit. The owner confirmed in RPCS3 (PC gta3.img import, 2026-12-05) that night lighting looks right.
+
+## 76. `gtacore::identify` holds the origin of files and judges whole archives by their DFFs and 
+- `gtacore::identify` holds the origin of files and judges whole archives by their DFFs and TXDs (`gtatool img info`, Origin in the Archive section). docs/FORMATS.md records the observations.
+
+## 77. ANP3 animations are skipped by their declared frame data size (agrees with all 148 ANP3 
+- ANP3 animations are skipped by their declared frame data size (agrees with all 148 ANP3 files of the PC gta3.img); the per-object walk knew only frame types 3 and 4 and gave up on levelxre.ifp.
+
+## 78. IMG list
+- IMG list: an origin filter; IFP entries list their animations and binary IPL entries their placed objects, with a text filter.
+
+## 79. A .txd file opened on its own can be edited (PC, Direct3D 8/9 only)
+- A .txd file opened on its own can be edited (PC, Direct3D 8/9 only): replace, add, rename, remove (gtacore::texture::txd_edit). Untouched textures keep their bytes. New and replaced pixels are DXT1/DXT5, or 32-bit if the old texture was uncompressed; palette textures become DXT. Sizes must be powers of two. Checked on 367 PC dictionaries (identical when unchanged; 364 with a first texture replaced and read back). Not yet checked in the game.
+
+## 80. PS2 dictionaries can be edited too
+- PS2 dictionaries can be edited too: replace, rename, remove (no add). Replace writes over the old pixels and palette, so size, depth, swizzling, upload packets and mip count stay; palette textures are quantised (median cut) when the image has more colours than fit. Checked on the 2772 PS2 dictionaries: identical when unchanged, and 25965 textures replaced with their own image read back with the same first level. Mip levels and the result in a PS2 game or emulator were not checked.
+
+## 81. Importing PS2 vehicles into the PS3 game crashed it (the 57 vehicles of the PS2 gta3.img, 
+- Importing PS2 vehicles into the PS3 game crashed it (the 57 vehicles of the PS2 gta3.img, found by halving the import and testing each part in RPCS3). A PS2 vehicle carries its collision in plugin 0x253F2FA as a headerless COL1 body; PC and mobile hold a COL3 block there, so the game read floats as pointers. model::colconv rewrites the plugin as COL3 when the PS2 model is converted (spheres, boxes, faces and 16-bit vertices; no shadow mesh; surface bytes reordered as in the PC models of the same cars, lighting byte 0). Checked against the PC models: counts, bounds and sphere shapes equal. The game itself has not run it yet.
+
+## 82. Importing the PS2 gta3.img, gta_int.img and cutscene.img into the PS3 game opens the 
+- Importing the PS2 gta3.img, gta_int.img and cutscene.img into the PS3 game opens the game, but playing shows wrong results (2026-12-06): a car (stretch) has plain paint with gold edges, models fail to load or look broken, some objects are invisible. Not yet bisected. Known: the converted stretch has the same parts and bounds as the PS3 original (so the geometry is not missing); differences are in flags/material/lighting. Suspects: vehicle and object materials, normals (PS2 stores none or int8), textures skipped for size, IPL not imported. Method when resumed: restore the originals (Desktop\texdb backup; the state with the imports is kept in Desktop\texdb com-ps2-import), import only gta3, look at the same spot, then split by category.
+
+## 83. Binary IPL (map placement) files of a PS2 source are now imported into the PS3 game 
+- Binary IPL (map placement) files of a PS2 source are now imported into the PS3 game (gtacore::iplconv, used by ps3import). Model ids differ between the games (4005 ids name another model in the PS2 and PS3 IDE files), so each placement gets the id its model name has in the PS3 data\*.ide; placements of models the PS3 lacks are dropped, LOD indexes follow the kept placements and the parked-car offset is moved. The source's IDE files are read from the DATA folder above the .img. Without them, or if the file is not a plain binary IPL, the entry is kept. Dry run against the PS2 gta3.img: 157 IPLs replaced, 57 not in the game, 4 files lose 1 to 3 placements. The PS2 map has fewer placements than the PS3 one (173 against 271 in countn2_stream0), so the world will look like the PS2 one. Text IPL files in data\maps are not handled. Not yet run in the game.
+
+## 84. Texture name clashes made the import damage the PS3 textures (2026-12-06)
+- Texture name clashes made the import damage the PS3 textures (2026-12-06). The PS2 holds other pictures under names the PS3 uses for its own: "yellow" (plain yellow in the PS3, a helipad "H" in the PS2), "cedar2" (green tree against a yellow bush), "vehiclewhite128" (white against a shattered-glass picture), CROGRL1 and others. The import replaced the PS3 row with whatever PS2 TXD had that name; the written pixels equal the PS2 decode (checked), so the fault was the choice, not the writing. Now a replacement is skipped ("other picture" in the report) when the 16x16 box-averaged mean difference to the game's texture is above 12 of 255; the same picture re-encoded stays under 10. Dry run of the three PS2 archives against a copy of the original game: 133 textures kept, among them the ones above. 2026-12-06 also: the converted stretch has the same parts, materials, colours and normals as the PC model (compared part by part), so the model is not what makes the car look wrong. IPL import is off by default (CLI --with-ipl): the PS3 map is the PC one and the PS2 map has fewer placements.
+
+## 85. Code split into modules (owner's request, 2026-12-06)
+
+- No behaviour change. Split: `texture/db`, `model/convert`, `model/mesh` (gtacore) and `app/commands`, `app/util` (GUI)
+  into folders; `adapt`, `iplconv`, `ps3import` became `import::{adapt, ipl, ps3}`. Public paths of the split modules
+  are unchanged (re-exported).
+- Built programs moved from the root to `dist/`; the duplicate "GtaToolGui - Copy.exe" was deleted. The temporary test
+  `zz_ps2_survey.rs` (read a folder on another computer, always failed here) was removed.
+- Copy of the folder before this: `..\gtatool-v2-final-backup.zip`.
+
+## 88. IMG names are read raw, as the directory lists them (owner's request, 2026-12-06; supersedes the name fix in 21)
+
+- The owner wants the crude names. Row i of the directory names data run i, also when the layout is recovered by
+  scanning. The one-row shift detection of 21 (PC player.img: names moved to the data whose size they match) was
+  removed, so it no longer warns "shifted by one row" and no longer renames anything.
+- Consequence: in a recovered PC player.img, names sit on the data the directory row points to by order, as other tools
+  show them; a rebuild writes those names. Extra data runs past the last row are still kept as `unnamed_N.dff/txd`,
+  since they have no row. The "listed as dff but data is txd" warning stays, as a hint.
+- Name bytes were already raw: up to the first NUL, case kept, leftover bytes after the NUL kept on rebuild (5).
+- Test: `names_shifted_by_one_row_are_kept_as_the_directory_lists_them`.
+
+## 89. GUI clean-up for modders; MINFO.BIN only on request; retextures go through the PS3 import (owner's request, 2026-12-06)
+
+- MINFO.BIN (supersedes the automatic part of 70): saving gta3/gta_int/cutscene.img inside a game's texdb folder no
+  longer rewrites models/MINFO.BIN by itself. GUI: Settings > "Update models/MINFO.BIN when saving a game IMG", off by
+  default. CLI: `--minfo` on `img replace/add/remove` and `game import`. `game minfo` and `game pack` are unchanged.
+- PS3 import, "other picture" (narrows 84): only textures from a PS2 dictionary are compared with the game's picture. A
+  PC or edited TXD with another picture under a game name is a retexture and replaces the row. The comparison grid now
+  follows the texture size below 16 pixels (a 2x1 texture filled 2 of 256 cells, so every small picture looked the
+  same). Test: `ps3_import_takes_a_retexture_but_keeps_the_game_picture_against_a_ps2_name_clash`.
+- Menus: the four "Batch DFFs ..." items, the "Native skinned models" toggle and File > "New IMG from DFF files
+  (mobile/PC)" became one Tools > "Convert DFFs (batch)" window (files: the open IMG's DFFs or picked files; target;
+  folder or new IMG; skinned as native). Writing into a folder asks before replacing files there, and a report names
+  every file that failed or has warnings (before: a count only, files replaced silently).
+- "Import into a PS3 game, textures of any size" became a tick box in the import's preview, shown when textures were
+  skipped for their size. Entry > "Export PNG from TXDs" was removed: Extract asks "the files or only PNG images". The
+  Convert buttons under the list of a lone DFF were removed (they are in the properties panel and the Tools menu), and
+  so was the greyed Replace button shown with nothing open. Save / Save As are greyed out when the open file cannot be
+  saved (they did nothing). Ctrl+E is shown only on the item it runs.
+- Settings menu: themes Dark (as before), Dark grey (lighter, neutral greys, no coloured highlights) and Light; the
+  language moved here. Kept in gtatool-gui-settings.txt beside the program. Status colours (OK / warning / problem)
+  are darker on the light theme to stay readable.
+  The 3D view's background follows the theme too (`RenderOptions::background`; the GPU view clears to the middle of the
+  software view's gradient).
+- The texture name editor of a DFF and its button are translated (they were English only) and carry a one-line hint.
+- CLI: the help without arguments lists every command (it left out game import/minfo, dat, obb, txd export, dff
+  rename); `detect` also names COL, IFP, IPL and DAT files.
+
+## 90. A TXD in the IMG list shows the models that use it (owner's request, 2026-12-06)
+
+- Selecting a TXD entry lists "Used by": the models the IDE files give it, its txdp parent and its child dictionaries.
+  Names in the open IMG are clickable, others are greyed ("not in this IMG").
+- It costs nothing per click: `IdeMap` keeps the reverse index (TXD -> models, built while the IDE files are read; the
+  first model listing wins, as for `txd_for`), and the IDE files are read once per game and shared with the 3D view.
+  The DFFs are not opened (that would parse every model of the IMG on each click).
+- Without IDE files (an IMG outside a game folder, nothing added under Textures > Add IDE files) only the DFF of the same
+  name is offered, with a warning saying so.
+- Test: `a_txd_lists_the_models_that_use_it_and_its_child_dictionaries`.
+
+## 91. OBB/ZIP, MINFO.BIN and the mecgrl2 flip removed from the program (owner's request, 2026-12-06)
+
+- The program no longer reads .obb/.zip archives (`game list/extract/pack`, `obb`, `--add`, gamedir.rs, zipidx.rs gone) and
+  no longer writes models/MINFO.BIN (`game minfo`, `--minfo`, the GUI setting, archive/minfo.rs gone). Supersedes the
+  parts of 43, 61, 64 and 89 that describe them. `game import` works on an unpacked USRDIR only.
+- The .idx writer (format in 61) and the MINFO.BIN builder were kept as separate crates outside the repository
+  (in a private folder: `obb-idx` and `minfo`), each with a test.
+- mecgrl2 is no longer drawn flipped (43): the game draws it upside down, but the texture is unused, so the bug stays.
+
+## 92. Extract window: DFF form and TXD form chosen together (owner's request, 2026-12-06)
+
+- Extract / Extract all opens one window when the entries hold DFFs or TXDs: DFFs as stored, PC or mobile/PS3 (a DFF already
+  in that form is copied unchanged, `prepare_for_target`), TXDs as files or PNG images, into one folder. The chosen buttons
+  stay highlighted; OK runs it. Replaces the old two-button question (the PNG-only path shares `write_txd_pngs`).
+- PS2 as an output: see 93.
+
+## 93. PC/mobile DFF written as PS2 native (owner's request, 2026-12-06; format in docs/PS2-DFF-WRITER-NOTES.md)
+
+- `model::ps2_write::pc_to_ps2` (the reverse of `ps2_to_pc`; `Target::Ps2`, `--target ps2`, Extract window button). Mobile native goes
+  through PC first; a DFF already PS2 native is copied unchanged. Written from the layout of five of the owner's PS2 models
+  (d_sign, d_sign01, bridge_1, infernus, swat): one split per material, DMA chain per batch, streams grouped after the tag area,
+  struct size declared 436 bytes per split above the real one, plugin order bin mesh, native, skin, 0x134, night colours, rest.
+- Triangles are unit strips (3 vertices, the first two flagged "do not draw", odd ones pre-swapped), batches of at most 72 (3 slots),
+  51 (4 slots) or 45 (skinned) vertices, below the 78/54/46 seen in the game's files. Valid but about twice the size; a real stripper is a TODO.
+- Positions /1024 (/128 prelit) as 16 bit, float when out of range; UVs /4096 (float for one set out of range); normals /128; skin bone slot
+  in the low 10 bits of each weight. Refused with a clear message: untextured, no colours and no normals, prelit skinned, skinned without
+  normals, two UV sets out of range.
+- A vehicle's collision goes back to the headerless COL1 body (`colconv::col3_to_col1_body`; the lighting byte is written as 0).
+- Tests: generated model -> PS2 -> reads back (model.rs), COL3 -> COL1 -> same body, and `tests/ps2_write.rs`, which does PS2 -> PC -> PS2 -> PC
+  on a folder named by GTATOOL_PS2_SAMPLES and compares every triangle (all five samples pass). NOT yet tested in PCSX2.
+
+## 94. PS2 writer, second pass: float pipeline, material pipeline ids, survey of every IMG (owner's request, 2026-12-06)
+
+- The game's own PS2 files use two vertex pipelines. 16 bit (split header word 1 = 0): positions /1024 (/128 prelit), UVs /4096,
+  tag area then data blocks. Float (word 1 = 1, no 0x134 chunk, no plugin 0x1F in the materials): positions, UVs as floats, colours,
+  normals, all inline in one RET tag, triangles joined by repeated vertices because positions carry no "do not draw" bit; skinned
+  models in the float form keep their weights in REF tags (5 slots, imm 0x8004) beside the inline tag. Found with the owner's
+  GTA_INT / CUTSCENE / GTA3 IMGs (survey script in the session notes; `examples/ps2_survey.rs` repeats the roundtrip).
+- The writer picks float when a value is out of the 16 bit range, when two corners of a triangle would land on one grid point (small
+  models lost triangles), when the grid step is more than 0.4% of the model's size (a 0.18 unit marker came back visibly smaller with
+  the 1/128 step of prelit geometry), and for skinned models with vertex colours or without normals. Against the game's own choice on
+  18888 PS2 geometries it agrees on 16929; it uses float where the game used 16 bit 1052 times (bigger file, nothing lost) and 16 bit
+  where the game used float 907 times (the game's reason is not in the data; size alone does not decide it: extents under 2 units are
+  64% float, above 8 units 1%).
+- Reader fix found on the way: `ps2_to_pc` read the float form's two UV sets (command 0x6C, address 0x8001) as skin weights unless the
+  geometry has a skin; it now reads them as UVs.
+- Materials of a 16 bit geometry carry plugin 0x1F = (0x131, 0x53F200xx), the vertex program id: 0x81 prelit, 0x83 prelit with night
+  colours, 0x8F that with an environment map and normals, 0x85 lit, 0x87 / 0x8B lit with an environment map (0x8B when it has strength
+  and there are two UV sets or the material has alpha), 0x89 skinned. The writer sets it (first in the extension) and drops it in
+  float geometry. Against the game's files: 73064 materials the same, 591 different (436 are 0x87 vs 0x8B).
+- Prelit geometry stores no normals; non-prelit with normals stores no colours; geometry with neither stores colours; untextured
+  geometry still has a UV stream (zeros). A geometry whose triangles are all degenerate gets one degenerate triangle so its vertices survive.
+- Survey (`cargo run --release -p gtacore --example ps2_survey -- IMG...`; every DFF written as PS2 and read back with the same drawn
+  triangles, parts and face orientation, the orientation being the area weighted sum of the triangle normals; a first version only
+  counted triangles and missed a winding bug at batch starts): PS2 GTA3 12816 of 12816 (GTA3_1 is the same data), gta_int 1886 of 1889,
+  cutscene 315 of 316, player 154 of 154; PS3 (gta3, gta_int, player, cutscene) 15336 of 15336 into PS2; PC (Steam gta3, gta_int,
+  player, cutscene) 15322 of 15325. Not ok: 3 models with 3 UV sets (int_boxing07, range_main, int_rest_main; the PS2 reader does not
+  read three sets either) and csremington92, whose parts count differs only by an empty geometry.
+- Not tested in the PS2 game or an emulator.
+
+## 95. Second UV set kept in the bone weight attribute on request (owner's request, 2026-12-11)
+
+The mobile vertex format has seven attribute types (position, UV, normal, colour, bone weight, bone index, night
+colour) and one UV set; `_rpGeometryNativeRead` cuts `numTexCoordSets` to 1. The PS2 cars' env2 ("x" map) parts have
+two UV sets (PS2 `sadler.dff` geometry 2: flags 0x010200f3), and the PS2 car FX pass reads the second one. Option
+`PrepareOptions::uv2_in_weights` (`--uv2-in-weights`, also on `game import`): an unskinned geometry with two sets
+keeps the second as attribute 4 (bone weight), float pair; on the PS3 that attribute is the RSX input ATTR1
+(BLENDWEIGHT), which the sa_patches car env2 shaders read. Stock shaders do not read it. Default off; the warning
+"only the first of 2 UV sets is kept" stays when it is off. Test: model.rs
+pc_to_mobile_keeps_the_second_uv_set_in_the_weight_attribute_on_request.
+
+## 96. Gaps between IMG entries keep the directory layout (2026-12-11)
+
+`gta3.img` written by the old prelit tool (`work\prelit`, also in the sa_patches mods) has one gap of 125 sectors
+before `bobcat.dff` (entry 9346); every entry is inside the file and none overlap, and the game reads it. The parser
+required each entry to start exactly where the previous one ended, fell back to the chunk scan and stopped with
+"scan found 3 entries but the directory lists 13557". Now an entry may start after the previous end (a gap); an
+entry that starts before it (overlap) still makes the directory invalid. Non-zero gap sectors are counted as
+unlisted data (warning; a rebuild drops them). Tests: img.rs gap_between_entries_keeps_the_directory_layout,
+overlapping_entries_are_not_a_valid_directory.
+
+## 97. Final test pass over every platform's files, and what it found (2026-12-14)
+
+Every texture dictionary (PC, PS2), every record of every texture database (PS3 and Android: ps3, dxt, etc, pvr, 360),
+every DFF of every IMG (PC, PS2, PS3, Android) converted to PC, mobile and PS2 and back, and every command.
+
+- A texture stored as RGBA4444 in a PS3 database had its 16 bit words written little-endian, so it came out with the
+  channels mixed (mean error about 85 of 255 on every database). The words are big-endian there, in the .dat and in the
+  .tmb. Test: texdb.rs ps3_rgba4444_is_written_as_big_endian_words.
+- The .txt was saved with CR LF; the game's own files use LF. The file's line ends are kept, so an unchanged database
+  now saves byte-identical. Test: texdb.rs the_text_file_keeps_its_line_ends.
+- Encoding 0x190A (GL_LUMINANCE_ALPHA, one byte each) was not decoded: telewireslong and telewireslong2 of the
+  Android gta3 (etc, pvr). It matches their DXT copies.
+- PS2 textures with a 16 bit (1555) palette could not be written (LD_CHAT.TXD), nor one whose mip chain ends with an
+  empty packet (LD_OTB.TXD, 2 x 2). Test: ps2.rs replaces_a_ps2_texture_with_a_16_bit_palette.
+- Left as limits: shirt.dff of the PS2 player.img is refused as a natively skinned mobile model ("an extension chunk
+  runs past its parent"); 3 UV set models; ANPK animations are not listed.
+- ETC1 and PVRTC copies of some textures differ from the DXT ones in the files themselves (finishFlag is a flat grey
+  block in the ETC data), not in decoding.
+- The licence notices of MobileTexDBEditor (rod1onov98, MIT), from which the project started, and of the PowerVR
+  reference decoder are in the files that descend from them.

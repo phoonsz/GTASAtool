@@ -1,0 +1,8 @@
+# GtaTools: core library, command line and GUI.
+[workspace]
+members = ["crates/gtacore", "crates/gtatool", "crates/gtatool-gui"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
