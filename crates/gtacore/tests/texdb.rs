@@ -824,6 +824,46 @@ fn ps3_import_takes_a_retexture_but_keeps_the_game_picture_against_a_ps2_name_cl
     assert_eq!(plan.count("replaced"), 1, "{}", plan.report());
     assert_eq!(plan.count("other picture"), 1, "{}", plan.report());
     assert!(plan.report().lines().any(|l| l.contains("ps2row") && l.contains("other picture")));
+    // DECISIONS 105: the PS2 picture goes in for its TXD only, as ps2row_clash, and ps2row gets hassibling=1.
+    assert_eq!(plan.count("txd texture"), 1, "{}", plan.report());
+    gtacore::import::ps3::apply(&plan).unwrap();
+    let db = TextureDatabase::open(&usrdir.join("texdb/gta3/gta3.txt")).unwrap();
+    let base = db.find_by_name("ps2row").unwrap();
+    assert_eq!(db.property_of(base, "hassibling").as_deref(), Some("1"));
+    assert_eq!(db.decode(base).unwrap().pixels, vec![128; 8]);
+    let child = db.find_by_name("ps2row_clash").unwrap();
+    assert_eq!(db.decode(child).unwrap().pixels, vec![250, 10, 10, 255, 10, 250, 10, 255]); // PS2 alpha 128 = opaque
+}
+
+#[test]
+fn ps3_import_gives_each_txd_its_own_picture_when_the_sources_differ() {
+    // DECISIONS 105: two TXDs with other pictures of one name. The picture most TXDs give (here the first read of a
+    // tie) takes the row; the other TXD gets NAME_<txd>, as the game's own databases hold such clashes.
+    let root = temp("ps3_import_txd_children");
+    let usrdir = root.join("USRDIR");
+    let grey = ImageRGBA { width: 2, height: 1, pixels: vec![128; 8] };
+    write_database(&usrdir.join("texdb/gta3"), "gta3", "ps3", &[("wall", grey)], true);
+    let mut archive = gtacore::archive::img::Archive::default();
+    let mut clump = rw(0x10, &[]);
+    clump.resize(2048, 0);
+    archive.add("a.dff", clump).unwrap();
+    fs::write(usrdir.join("texdb/gta3.img"), archive.build().unwrap()).unwrap();
+    let red = [250, 10, 10, 255, 250, 10, 10, 255];
+    let blue = [10, 10, 250, 255, 10, 10, 250, 255];
+    fs::write(root.join("one.txd"), pc_txd("wall", red)).unwrap();
+    fs::write(root.join("two.txd"), pc_txd("wall", blue)).unwrap();
+    let plan = gtacore::import::ps3::plan(&usrdir, &[root.join("one.txd"), root.join("two.txd")], false, false).unwrap();
+    assert_eq!(plan.count("conflict"), 0, "{}", plan.report());
+    assert_eq!(plan.count("replaced"), 1, "{}", plan.report());
+    assert_eq!(plan.count("txd texture"), 1, "{}", plan.report());
+    gtacore::import::ps3::apply(&plan).unwrap();
+    let db = TextureDatabase::open(&usrdir.join("texdb/gta3/gta3.txt")).unwrap();
+    let base = db.find_by_name("wall").unwrap();
+    let child = db.find_by_name("wall_two").unwrap();
+    assert_eq!(db.property_of(base, "hassibling").as_deref(), Some("1"));
+    // pc_txd holds BGRA
+    assert_eq!(db.decode(base).unwrap().pixels[..4], [10, 10, 250, 255]);
+    assert_eq!(db.decode(child).unwrap().pixels[..4], [250, 10, 10, 255]);
 }
 
 #[test]
@@ -851,4 +891,76 @@ fn the_text_file_keeps_its_line_ends() {
         open(&root.join("src")).save_as(&root.join("out")).unwrap();
         assert_eq!(text(root.join("out/db.txt")), lines);
     }
+}
+
+#[test]
+fn ps3_import_puts_a_txd_picture_on_the_row_its_affiliate_points_to() {
+    // DECISIONS 108: the game reads NAME_<txd> for a TXD when NAME has hassibling=1, and an affiliate row shows the
+    // picture of the row it points to. So the TXD's picture replaces that parent; when TXDs sharing the parent give
+    // different pictures, the parent takes the first and the others get their own rows.
+    let root = temp("ps3_import_affiliate_parent");
+    let usrdir = root.join("USRDIR");
+    let dir = usrdir.join("texdb/gta3");
+    let grey = ImageRGBA { width: 2, height: 1, pixels: vec![128; 8] };
+    write_database(&dir, "gta3", "ps3", &[("wall", grey.clone()), ("brick", grey.clone()), ("slate", grey)], true);
+    fs::write(
+        dir.join("gta3.txt"),
+        "\"wall\" width=2 height=1 hassibling=1\r\n\"brick\" width=2 height=1\r\n\"slate\" width=2 height=1\r\n\
+         \"wall_one\" \"affiliate=brick\"\r\n\"wall_two\" \"affiliate=wall\"\r\n\"tile\" \"affiliate=slate\" hassibling=1\r\n",
+    )
+    .unwrap();
+    append(dir.join("gta3.ps3.toc"), &[0xFF; 12]);
+    let mut archive = gtacore::archive::img::Archive::default();
+    let mut clump = rw(0x10, &[]);
+    clump.resize(2048, 0);
+    archive.add("a.dff", clump).unwrap();
+    fs::write(usrdir.join("texdb/gta3.img"), archive.build().unwrap()).unwrap();
+    let red = [250, 10, 10, 255, 250, 10, 10, 255];
+    let blue = [10, 10, 250, 255, 10, 10, 250, 255];
+    let green = [10, 250, 10, 255, 10, 250, 10, 255];
+    fs::write(root.join("one.txd"), pc_txd("wall", red)).unwrap();
+    fs::write(root.join("two.txd"), pc_txd("wall", blue)).unwrap();
+    fs::write(root.join("three.txd"), pc_txd("brick", green)).unwrap();
+    fs::write(root.join("four.txd"), pc_txd("tile", red)).unwrap();
+    fs::write(root.join("five.txd"), pc_txd("tile", blue)).unwrap();
+    let files = [root.join("one.txd"), root.join("two.txd"), root.join("three.txd"), root.join("four.txd"), root.join("five.txd")];
+    let plan = gtacore::import::ps3::plan(&usrdir, &files, false, false).unwrap();
+    assert_eq!(plan.count("conflict"), 0, "{}", plan.report());
+    gtacore::import::ps3::apply(&plan).unwrap();
+    let db = TextureDatabase::open(&dir.join("gta3.txt")).unwrap();
+    let pixel = |name: &str| db.decode(db.find_by_name(name).unwrap()).unwrap().pixels[..4].to_vec();
+    // pc_txd holds BGRA
+    assert_eq!(pixel("wall_one"), [10, 10, 250, 255]); // one.txd: through brick
+    assert_eq!(pixel("brick"), [10, 10, 250, 255]);
+    assert_eq!(pixel("wall_two"), [250, 10, 10, 255]); // two.txd: through wall
+    assert_eq!(pixel("wall"), [250, 10, 10, 255]);
+    assert_eq!(pixel("brick_three"), [10, 250, 10, 255]); // three.txd shares brick with one.txd, other picture
+    assert!(db.is_affiliate(db.find_by_name("wall_one").unwrap()));
+    // A base row that is itself an affiliate stays one for the first TXD; the other gets NAME_<txd>.
+    assert!(db.is_affiliate(db.find_by_name("tile").unwrap()));
+    // (a tie: the first read wins, and files are read in name order, five before four)
+    assert_eq!(pixel("slate"), [250, 10, 10, 255]);
+    assert_eq!(pixel("tile_four"), [10, 10, 250, 255]);
+}
+
+#[test]
+fn ps3_import_of_a_new_txd_keeps_the_game_picture_of_a_shared_name() {
+    // DECISIONS 109: a new map's TXD with a texture name the game uses gets NAME_<txd>; the game's row stays.
+    let root = temp("ps3_import_new_txd");
+    let usrdir = root.join("USRDIR");
+    let grey = ImageRGBA { width: 2, height: 1, pixels: vec![128; 8] };
+    write_database(&usrdir.join("texdb/gta3"), "gta3", "ps3", &[("wall", grey)], true);
+    let mut archive = gtacore::archive::img::Archive::default();
+    let mut clump = rw(0x10, &[]);
+    clump.resize(2048, 0);
+    archive.add("a.dff", clump).unwrap();
+    fs::write(usrdir.join("texdb/gta3.img"), archive.build().unwrap()).unwrap();
+    fs::write(root.join("arena.txd"), pc_txd("wall", [250, 10, 10, 255, 250, 10, 10, 255])).unwrap();
+    let plan = gtacore::import::ps3::plan_full(&usrdir, &[root.join("arena.txd")], false, false, false, true, Default::default()).unwrap();
+    gtacore::import::ps3::apply(&plan).unwrap();
+    let db = TextureDatabase::open(&usrdir.join("texdb/gta3/gta3.txt")).unwrap();
+    let base = db.find_by_name("wall").unwrap();
+    assert_eq!(db.decode(base).unwrap().pixels[..4], [255, 255, 255, 255][..4].iter().map(|_| 128).collect::<Vec<u8>>()[..]);
+    assert_eq!(db.property_of(base, "hassibling").as_deref(), Some("1"));
+    assert_eq!(db.decode(db.find_by_name("wall_arena").unwrap()).unwrap().pixels[..4], [10, 10, 250, 255]);
 }

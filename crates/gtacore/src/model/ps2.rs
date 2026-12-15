@@ -281,9 +281,9 @@ fn geometry(d: &[u8], body: usize, end: usize) -> Result<Out> {
     if sets == 0 {
         sets = if flags & 0x80 != 0 { 2 } else { usize::from(flags & 0x04 != 0) };
     }
-    if sets > 2 {
-        return Err(format!("{sets} UV sets are not supported"));
-    }
+    // int_boxing07, range_main and int_rest_main (PS2 gta_int) say 3 sets, but the VIF data has no unpack for a third
+    // (only 0x64/0x65 one set, 0x6C/0x6D two): read them as the two the data holds (DECISIONS 103).
+    sets = sets.min(2);
 
     let mut verts: Vec<Vert> = Vec::new();
     let mut seen: HashMap<Vec<u32>, u32> = HashMap::new();

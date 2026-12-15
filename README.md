@@ -32,7 +32,9 @@ GTASAtool dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]   the TXD the
 GTASAtool dat info     FILE.dat                                text .dat: data lines and sections
 GTASAtool dat export   FILE.dat OUT.csv                        one csv row per data line
 GTASAtool game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl]   PC/PS2 files into a PS3 game
-GTASAtool game minfo   USRDIR [--dry-run]   mods/models/MINFO.BIN for the game plus its mods folder
+GTASAtool game minfo   USRDIR [--dry-run] [--always]   mods/models/MINFO.BIN for the game plus its mods folder
+GTASAtool game limits  USRDIR [--mapcache]   game + mods against the PS3 tables, and placed models with no collision
+GTASAtool game build   USRDIR LIST OUT [--mapcache]   a mods folder made from scratch from a list of mods
 GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...               change the texture names a model asks for
 GTASAtool dat import   FILE.dat IN.csv OUT.dat                 apply the edited csv (empty line number adds a row, -N deletes)
 GTASAtool texdb compare  DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv   TXD textures against the database
@@ -260,6 +262,28 @@ converted files are checked by reading them back, not in every game on every con
 ## Importing PC or PS2 files into a PS3 game
 
 GUI: Tools > Import PC/PS2 files into a PS3 game... CLI: `GTASAtool game import USRDIR SOURCE.img|FOLDER... [--dry-run] [--allow-resize] [--with-ipl]`. Models, collision, animations and data go into the game's IMG entries of the same name (PS2 models are converted); textures go into the texture databases. A texture whose size differs is skipped unless `--allow-resize` (GUI: a tick box in the preview of the import); a texture from a PS2 dictionary whose picture differs a lot from the game's under the same name is kept as the game has it (DECISIONS 84). Textures from PC or edited dictionaries always go in, so retextures work (DECISIONS 89). models/MINFO.BIN is not touched by the import: run `GTASAtool game minfo USRDIR` afterwards (it reads the .obb archives and the mods folder, and writes mods/models/MINFO.BIN only when the game's own one no longer fits). IPL map files are not imported unless `--with-ipl` (the PS3 map is the PC one). Nothing is written with `--dry-run`; ps3-import-report.csv lists every file. First originals are kept as .bak.
+
+Texture names: when TXDs hold different pictures under one name, each TXD gets its own picture as a `NAME_<txd>` row
+with `hassibling=1` on NAME, the game's own per-TXD lookup; a TXD's picture goes on the row the game reads for it,
+following affiliates to the row they point to (DECISIONS 105, 108).
+
+### game build
+
+`GTASAtool game build USRDIR LIST OUT [--mapcache]` starts from the game's own files (its .obb archives, never an
+earlier build), applies the mods of LIST in order and writes OUT/mods with only the files that differ from the game's,
+plus MINFO.BIN, a report and the limit check (exit 1 when the game would not load it). Remove a mod = delete its line
+and build again. LIST has one mod per line, `NAME | OPTIONS | PATH | PATH ...` (`#` starts a comment), options:
+
+- `whole-map`: a whole map of another version (the PS2 one), ids translated to the game's numbering (DECISIONS 103)
+- `allow-resize`, `with-ipl`: as for game import
+- `new-map`: a PC map mod with models of its own (IMG/DFF/TXD/COL, IDE, text IPL): free model ids, the IDE in
+  data/maps/<mod>/ with a gta.dat line, the placements added to the end of the last map IPL, textures beside the
+  game's (DECISIONS 109). PC plugins (.asi) are not used.
+- `copy`: files already in the PS3's form, copied into mods as they are
+- `-`: none
+
+`--mapcache` means the EBOOT has the SA_Patcher patch mapcache, which a changed map needs (models/CINFO.BIN is made
+for the original map). `game limits` checks a game folder the same way.
 
 # tested
 

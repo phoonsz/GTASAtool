@@ -87,11 +87,15 @@ fn col(new: &[u8], entry: &[u8], out: &mut Adapted) {
             }
         }
     }
-    let extra = from.iter().filter(|c| !base.iter().any(|b| b.name == c.name)).count();
-    if extra > 0 {
-        out.warnings.push(format!("{extra} model(s) of the file are not in the entry and were left out"));
+    // Models only the file has (PS2-only models, LODs with collision of their own) keep their blocks: without one, a
+    // placed model has no collision model and the game reads a null one in CWorld::Add (DECISIONS 107). The game
+    // skips a block whose model no IDE defines.
+    let mut extra = 0;
+    for c in from.iter().filter(|c| !base.iter().any(|b| b.name == c.name)) {
+        data.extend_from_slice(c.data);
+        extra += 1;
     }
-    out.action = format!("collision merged: {taken} model(s) from the file, {kept} kept from the entry");
+    out.action = format!("collision merged: {taken} model(s) from the file, {kept} kept from the entry, {extra} only in the file");
     out.data = data;
 }
 
@@ -174,13 +178,15 @@ mod tests {
     #[test]
     fn merges_collision_keeping_ids_and_missing_models() {
         let entry = [block(b"COL3", "a", 7, 1), block(b"COL3", "b", 8, 1), block(b"COL3", "c", 9, 1)].concat();
-        let new = [block(b"COL2", "a", 100, 1), block(b"COL2", "b", 101, 5)].concat();
+        let new = [block(b"COL2", "a", 100, 1), block(b"COL2", "b", 101, 5), block(b"COL2", "lodd", 102, 2)].concat();
         let r = adapt_for_entry("x.col", &new, &entry);
         let got = col_blocks(&r.data).unwrap();
-        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), 4);
         assert_eq!(got[0].data, block(b"COL3", "a", 7, 1));
         assert_eq!(got[1].data, block(b"COL2", "b", 8, 5));
         assert_eq!(got[2].data, block(b"COL3", "c", 9, 1));
+        // only in the file (a PS2 LOD with its own collision): kept, DECISIONS 107
+        assert_eq!(got[3].data, block(b"COL2", "lodd", 102, 2));
     }
 
     #[test]

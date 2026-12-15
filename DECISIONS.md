@@ -762,3 +762,152 @@ gtacore, gtatool and gtatool-gui. Older entries say GtaTools / gtatool.
 - The owner wants mods/models/MINFO.BIN present after every SA_Patcher build, also when the game's own list fits
   (the MINFO patch is "required" and should leave its file). `--always` writes it then (bytes = the built list, equal
   to the game's own in that case). Default behaviour unchanged. Test: tests/minfo.rs (dry run writes nothing).
+
+## 101. texdb compare counts alpha
+- `difference` compared R, G and B only. Gang-tag masks hold their shape in alpha: `ganggraf01_LA_m` is black with the
+  tag in alpha on the PS3, black with alpha 0 everywhere on the PC (all 2048 DXT1 blocks are transparent black: checked
+  in the raw data), and colour with alpha 0 on the PS2 (same raster format as ganggraf03_la, which decodes with alpha up
+  to 211). PC and PS3 came out "similar" (both black) and PS2 "different" (54.5, colour nobody sees).
+- Now the larger of two means: colour, each colour weighted by its own alpha (a colour under alpha 0 never shows), and
+  alpha. For opaque pictures this is the old RGB mean. (A plain mean over four channels divided an alpha-only change
+  by 4: the tag mask, 48 apart in alpha, fell under the limit.) Used only by `texdb compare` (limit 20); import is not affected.
+  Test: cmd_texdb::tests::alpha_counts_and_hidden_colour_does_not.
+
+## 102. `dff rename` with one pair
+- The command needed two OLD=NEW pairs: the argument guard was `n >= 5` where `n` counts the subcommand, the two paths
+  and the pairs (`txd export` uses the same counting). Now `n >= 4`. Found by texclash.py (2026-12-15).
+
+## 103. `game import --whole-map`: the PS2 map with the PS3's model numbers (2026-12-16)
+- The owner wants every PS2 map file in the PS3 game, then a patch that picks the best of each. The import took only
+  DFF, COL, IFP, DAT and binary IPL entries that the game already had; text IDE and IPL files, the PS2's extra entries
+  (87: line01..09, budha_whel*, binary IPLs such as countn2_stream9) and loose path data were skipped.
+- 4242 ids name another model in the PS2 and the PS3 IDE files (the country maps were renumbered after the PS2), and
+  main.scm asks for models by id. So the PS2 IDE files go in with the PS3's id for each name (`import::mapfiles`); a
+  model only the PS2 has gets a free id above every id in use (18631+); the PS3-only definitions of a replaced IDE are
+  kept, appended in sections of their kind; 2dfx lines take the id of their model's name. Text IPL inst lines and
+  binary IPLs take the same numbering, so no placement is dropped.
+- Loose files go to the game's file of the same path below DATA (case ignored). Folders are read with subfolders.
+- PS2 pictures replace the game's even when they differ (the "other picture" rule of DECISIONS 84 is off). Names
+  whose PS2 TXDs disagree still keep the game's picture ("conflict").
+- int_boxing07, range_main, int_rest_main (PS2 gta_int) set 3 UV sets in the geometry flags, but their VIF data
+  only unpacks two (no unpack for a third exists in the reader): read as two.
+- Result on the original PS3 files: 13262 + 1939 archive entries replaced, 87 added, 63 data files, 0 failed, 0
+  placements dropped; img and texdb validate clean. Test: mapfiles::tests::keeps_target_ids_adds_new_ones_and_keeps_target_only_models.
+
+## 104. The PS3 holds 14000 map models; whole-map keeps a game-only model only if the script may use it (2026-12-16)
+- The first `--whole-map` import crashed RPCS3 while loading the IDE files (access violation reading 0x1c in
+  CFileLoader::LoadObject at 0x3e8920): the IDE files defined 14005 plain map models (objs without flag 0x1000). The
+  EBOOT's CAtomicModelInfo store runs from 0x92cdac to the next store at 0x9ec430 = 14000 entries of 56 bytes (the
+  Android source has NUM_ATOMIC_MODEL_INFOS 14000). The original game defines 13983.
+- Of the 170 models only the PS3 IDE files define, none is placed by any IPL, named in the EBOOT, or named in the
+  script; 12 have ids that appear as int16/int32 constants in mainPS3.scm or scriptps3.img. Those 12 are kept, the
+  rest left out ("dropped model"). With no script below USRDIR\data\script all are kept, as before.
+- The import now counts the map models of every IDE file the game will have and stops above 14000. PS2 map: 13847.
+- Tests: mapfiles::tests::script_ids_and_atomic_count.
+- The second build crashed in cacheLoadCol (0x3e4554): models/CINFO.BIN (CColAccel cache) holds collision bounds and
+  IPL flags by model id for the original map. A changed map needs the EBOOT patch `mapcache` (SA_Patcher), which makes
+  the game read the IDE/IPL/COL files as the PC does; GTASAtool cannot rebuild that cache.
+
+## 105. Map limits (`game limits`), the IDE files gta.dat lists, and one picture per TXD (2026-12-16)
+- `game limits USRDIR [--mapcache]` (data::limits) counts the game plus its mods folder against the PS3's tables, all
+  equal to the Android source: model ids < 20000 (TXD slots start there), objs 14000 (DECISIONS 104), damage 70,
+  tobj 169, weap 51, anim + hier 92, cars 212, peds 278, MINFO slots 20550, COL files 255 (+1 generic), streamed IPL
+  256, text IPL 64 (CColAccel sections), TXD 5000. Collision models: without patch `mapcache` the game reads
+  CINFO.BIN, so a changed map is wrong whatever the count (printed as a NOTE); with it, 20000. Exit 1 over a limit or
+  with two names on one id.
+- Collision models counted = COLL/COL2/COL3 blocks of the archives' COL files whose model an IDE defines
+  (LoadCollisionFile). The original game has 10155 such blocks; CINFO.BIN recorded 10145: the 10 others are timed
+  models (casinoblock*_nt, htl_fan_*_dy...) whose model does not own its collision. COL4 blocks end a file's loading.
+- `leveldes\leveldes.ide` sits in the PS3 data folder but neither default.dat nor gta.dat lists it; its
+  china_town_gateb has id 16701, which countn2.ide gives lod_rockgp1_05. The whole-map import read every IDE in the
+  folder and so numbered by it (two names on 16701 in SFe.ide). Now it reads only the IDE lines of default.dat and
+  gta.dat.
+- Textures: the mobile database already holds one picture per TXD. When any row NAME has hassibling=1, the game first
+  looks for NAME_<current TXD name> (TextureDatabaseRuntime::GetTexture; PS3 0x81f84, "%s_%s" at 0x70485c; the
+  current TXD name is set by CTxdStore::SetCurrentTxd). gta3 has 971 such rows and 1152 children, either a picture
+  of their own or `affiliate=`. The import used to skip a name when two TXDs gave different pictures ("conflict",
+  518 in the PS2 map) or when a PS2 picture differed from the game's ("other picture"). Now the picture most TXDs
+  give takes NAME (the game's stays on "other picture"), every other TXD gets its own row NAME_<txd>, and NAME gets
+  hassibling=1. PS2 map: 547 such rows. 277 conflicts remain, all one case: the game already has NAME_<txd> as an
+  affiliate of another row and the PS2 picture for that TXD differs; an affiliate cannot take a picture of its own
+  (the game crashes), so it stays as the game has it. No model is renamed; the patcher's texclash (NAME_cN plus
+  `dff rename`) does the same job the hard way.
+- Tests: limits::tests::counts_col_blocks, texdb ps3_import_gives_each_txd_its_own_picture_when_the_sources_differ,
+  and the "other picture" test now checks the child row.
+
+## 106. `game build USRDIR LIST OUT [--mapcache]`: mods made from a list, never in place (2026-12-16)
+- Installing mods one over another left no way to take one out, and each import read the previous one's output.
+  `game build` (import::build) copies the game's own gta3/gta_int archives and databases and data files out of the
+  .obb archives into OUT\.work, applies the list's mods in order with the normal import (a later mod wins), and
+  writes into OUT\mods only the files that then differ from the game's, plus MINFO.BIN and the limit table
+  (OUT\build-report.txt, one CSV per mod). Removing a mod = deleting its line and building again.
+- List lines: `NAME | OPTIONS | PATH | PATH...`; options whole-map, allow-resize, with-ipl, copy (folder copied into
+  mods as it is) or `-`. OUT\mods is replaced only when it holds the `.gtasatool-build` mark.
+- The PS2-map list gives the same 74 files as the in-place import (compared byte for byte) plus data\maps\txd.ide,
+  which the game does not read.
+- Test: build::tests::reads_list_lines.
+
+## 107. Placed models need a collision model: streamed IPL LOD links and PS2-only COL blocks (2026-12-16)
+- The fourth PS2-map build crashed on the loading screen: access violation reading 0x0 in CEntity::GetBoundRect
+  (0x3349c8), from CEntity::Add (0x332b60) <- CWorld::Add (0x382aa4) <- LoadScene for a text IPL (0x3ea118; the last
+  line read was LAn.ipl's cull zone "imp_la"). GetBoundRect reads the model's collision model; objs models get one
+  only from a COL block of their name, and a LOD from its child: in LoadScene a LOD with exactly one child shares that
+  child's collision (FileLoader LoadScene; CColAccel IPLACTION_SHARE_LOD_COL). LOD models have no COL blocks of their
+  own in the PS3 game (lodroads01_lan.dff exists, no block), so a LOD left with no child or several crashes.
+- Cause 1, in `import::ipl::remap`: the LOD field of a streamed binary IPL (lan_stream3.ipl) indexes the placements
+  of its parent text IPL (LAn.ipl; CIplStore::LoadIpl uses the parent's pEntityArray), not the file's own list. The
+  remap treated it as its own index: values past the file's length became -1, the rest pointed at wrong LODs.
+  1269 LOD models of the PS2 map lost every child. Now the field is kept as it is (the text IPL is written line for
+  line, so the parent indices stay valid). This also broke LODs in any earlier `--with-ipl` import.
+- Cause 2, in `import::adapt::col`: merging a PS2 COL file into the game's entry kept only the models the entry had
+  ("left out" warning). The PS2 gives some LODs and PS2-only models their own blocks (vegasn_3.col lodasNroad071b;
+  lan2_1.col superlodlan2a/b, LODs of several LODs). Those blocks are now appended; the game skips a block whose model
+  no IDE defines.
+- `game limits` (and so `game build`) now reports placed models that will have no collision model, simulating the
+  sharing above per text IPL with its `<name>_stream*` parts (limits::without_collision). Original game: 0. Fourth
+  build: 1282 (the crash). Fixed build: 0.
+- Tests: ipl::tests::renames_ids_drops_unknown_models_and_keeps_lod_indices_of_the_parent_ipl,
+  adapt::tests::merges_collision_keeping_ids_and_missing_models (block only in the file kept),
+  limits::tests::a_lod_takes_the_collision_of_its_only_child.
+
+## 108. A TXD's picture goes where the game reads it: NAME_<txd> rows and affiliate parents (2026-12-16)
+- The owner wants every PS2 picture in the PS2-map build. The fifth build still kept 277 game pictures: the import
+  looked up `<txd>_NAME` (the player naming) and then NAME, so a TXD whose game row is `NAME_<txd>` landed on NAME;
+  when NAME_<txd> was an affiliate (2285 affiliate rows in gta3, 541 of them with hassibling=1, e.g.
+  "ahoodfence2_lod" "affiliate=ahoodfence2" hassibling=1), the picture was skipped as a conflict.
+- Now the row is the one TextureDatabaseRuntime::GetTexture reads for that TXD: NAME_<txd> when the row NAME has
+  hassibling=1, else NAME; an affiliate is followed to its root, and the picture is decided at the root with every
+  TXD that reaches it. The picture most of them give replaces the root (the affiliates keep pointing at it). A TXD
+  with another picture: if the row it read is its own NAME_<txd> affiliate, that row is replaced by a picture row of
+  the same name (keeping hassibling); otherwise it gets NAME_<txd> beside the shared row, and hassibling=1 on it.
+- PS2 map: 0 conflicts (was 277), 298 affiliates turned into picture rows, 2364 txd-texture rows in all; texdb
+  validate OK, game limits OK.
+- Test: texdb::ps3_import_puts_a_txd_picture_on_the_row_its_affiliate_points_to.
+
+## 109. `game build` new-map: a PC map mod with models of its own (cs_assault) (2026-12-15)
+- A PC map mod (modloader style, here cs_assault: cs_assault.img with 3 DFF + 3 TXD, cs_assault.ide with 5 objs,
+  cs_assault.ipl with 2 inst lines, cs_assault.col (COL3), gtadat.txt with IMG/IDE/COLFILE/IPL lines, and a PC .asi
+  plugin) goes in with the list option `new-map`.
+- Ids: the mod's own ids (19000..19004) are ignored; each model gets the next free id after the game's highest
+  (mapfiles::assign), under 20000 where TXD slots start (PS2-map build: 18653..18657). A name the game already defines
+  is refused (that is a replacement, not a new map).
+- The IDE is written with those ids to data/maps/<mod>/ and gta.dat gets `IDE data\maps\<mod>\x.ide` after its
+  last IDE line. The IPL is NOT a new file: the first build had `IPL data\maps\cs_assault\cs_assault.ipl` and crashed
+  while loading (RPCS3 log: the game asked for "mods/data/maps/cs_assault/cs_assault.ipl " with a trailing space, then
+  "data/maps/...ipl"; the open at 0x33d274 returned null, read at 0x0 in the IPL loader called at 0x3ea190, r30 = the
+  gta.dat line). The game passes an IPL line with its line end turned into a space; the archive search ignores that,
+  so the game's own IPLs open, but the mods patch opens a file in no archive by the name as asked, space included.
+  The IDE line is read without it (cs_assault.ide opened). So the mod's IPL sections are appended to the end of the
+  last map IPL that gta.dat names and that has an inst section (data/maps/Audiozon.ipl), keeping its line ends; at
+  the end, the LOD indices its streamed files use stay valid. No IMG or COLFILE line: the DFFs and the
+  COL go into gta3.img (mobile makes a model's TXD slot from its IDE line, CBaseModelInfo::SetTexDictionary, and the
+  PS3 archives hold no .txd entries; textures come from the texture database). The lines are spelled like the files
+  in mods/ because a file in no archive is opened by the name gta.dat gives (patch_modsmem); on RPCS3 case does not
+  matter, the console's disk is untested for this.
+- Textures of the mod's TXDs never replace the game's: a name the game has gets NAME_<txd> beside it (hassibling=1);
+  a new name gets a plain row; two mod TXDs with different pictures of one new name (assault_lm_08 in
+  assault_door_011.txd and cs_assault.txd): the first read takes NAME, the other NAME_<txd>.
+- Not on the PS3: the .asi (PC code: the three doors, opened by proximity, and the clock fixed at 00:00); the doors
+  are defined but not placed. Spawn point from the mod's readme: 22.05, -83.86, 804.58, interior 0.
+- Tests: build::tests::a_new_map_gets_free_ids_its_own_files_and_gta_dat_lines,
+  texdb::ps3_import_of_a_new_txd_keeps_the_game_picture_of_a_shared_name.

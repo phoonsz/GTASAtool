@@ -192,6 +192,8 @@ fn zip_directory(path: &Path) -> Result<Vec<Stored>> {
 /// The game's files as a PS3 USRDIR with the mods patch gives them.
 pub struct GameFiles {
     usrdir: PathBuf,
+    /// The mods folder read before the archives: USRDIR/mods unless `with_mods` named another.
+    mods: PathBuf,
     archives: HashMap<String, Stored>,
     /// Files taken from mods whose case differs from the game's own name: the game does not load those.
     pub wrong_case: Vec<String>,
@@ -201,7 +203,19 @@ pub struct GameFiles {
 
 impl GameFiles {
     pub fn new(usrdir: &Path) -> Result<Self> {
-        Ok(Self { usrdir: usrdir.to_path_buf(), archives: read_archives(usrdir)?, wrong_case: Vec::new(), from_mods: Vec::new() })
+        Self::with_mods(usrdir, &usrdir.join("mods"))
+    }
+
+    /// The game of `usrdir` with the mods folder `mods` (e.g. a build's output, not yet in the game folder).
+    pub fn with_mods(usrdir: &Path, mods: &Path) -> Result<Self> {
+        Ok(Self { usrdir: usrdir.to_path_buf(), mods: mods.to_path_buf(), archives: read_archives(usrdir)?, wrong_case: Vec::new(), from_mods: Vec::new() })
+    }
+
+    /// The names of the game's own files (as the archives spell them), sorted.
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.archives.values().map(|s| s.name.clone()).collect();
+        v.sort();
+        v
     }
 
     /// The game's own file (archives, or the loose USRDIR without archives), ignoring mods.
@@ -221,7 +235,7 @@ impl GameFiles {
 
     /// The file the game loads: mods first.
     pub fn open(&mut self, name: &str) -> Result<Option<Box<dyn Read>>> {
-        let mods = self.usrdir.join("mods");
+        let mods = self.mods.clone();
         if let Some(p) = find_loose(&mods, name) {
             let rel = p.strip_prefix(&mods).unwrap_or(&p).to_string_lossy().replace('\\', "/");
             if let Some(own) = self.archives.get(name) {
@@ -258,10 +272,16 @@ pub fn make_for_mods(usrdir: &Path, dry_run: bool) -> Result<(Outcome, GameFiles
 
 /// `make_for_mods`; with `always`, the mods copy is written even when the game's own list fits (DECISIONS 100).
 pub fn make_for_mods_with(usrdir: &Path, dry_run: bool, always: bool) -> Result<(Outcome, GameFiles)> {
-    let mut files = GameFiles::new(usrdir)?;
+    make_for(GameFiles::new(usrdir)?, dry_run, always)
+}
+
+/// `make_for_mods_with` for the mods folder `files` reads (written into that folder).
+pub fn make_for(mut files: GameFiles, dry_run: bool, always: bool) -> Result<(Outcome, GameFiles)> {
+    let usrdir = files.usrdir.clone();
+    let usrdir = usrdir.as_path();
     let bytes = build(&mut |name: &str| files.open(name))?;
-    let target = usrdir.join(MODS_PATH);
-    let existing = find_loose(&usrdir.join("mods"), "models/minfo.bin");
+    let target = files.mods.join("models").join("MINFO.BIN");
+    let existing = find_loose(&files.mods, "models/minfo.bin");
     if let Some(path) = &existing {
         if fs::read(path).map_err(|e| format!("{}: {e}", path.display()))? == bytes {
             return Ok((Outcome::Unchanged, files));

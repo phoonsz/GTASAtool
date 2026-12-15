@@ -68,20 +68,15 @@ pub fn remap(data: &[u8], from: &BTreeMap<u32, String>, to: &BTreeMap<String, u3
     if start != 76 || [8, 12, 16, 24, 32, 36, 40, 44, 48, 52, 56].iter().any(|&at| word(data, at) != Some(0)) {
         return None;
     }
-    let mut new_index = vec![-1i32; count];
+    // The LOD field is left as it is: it indexes the placements of the parent text IPL (CIplStore::LoadIpl,
+    // pEntityArray), not this file's list (DECISIONS 107).
     let mut kept: Vec<Vec<u8>> = Vec::new();
-    for (i, inst) in list.chunks_exact(40).enumerate() {
+    for inst in list.chunks_exact(40) {
         let id = word(inst, 28)?;
         let Some(&target) = from.get(&id).and_then(|n| to.get(n)) else { continue };
         let mut inst = inst.to_vec();
         inst[28..32].copy_from_slice(&target.to_le_bytes());
-        new_index[i] = kept.len() as i32;
         kept.push(inst);
-    }
-    for inst in &mut kept {
-        let lod = i32::from_le_bytes(inst[36..40].try_into().ok()?);
-        let lod = usize::try_from(lod).ok().map_or(-1, |l| new_index.get(l).copied().unwrap_or(-1));
-        inst[36..40].copy_from_slice(&lod.to_le_bytes());
     }
     let dropped = count - kept.len();
     let mut out = data[..start].to_vec();
@@ -107,13 +102,13 @@ mod tests {
     }
 
     #[test]
-    fn renames_ids_drops_unknown_models_and_fixes_lod_and_cars() {
+    fn renames_ids_drops_unknown_models_and_keeps_lod_indices_of_the_parent_ipl() {
         let mut d = b"bnry".to_vec();
         d.resize(76, 0);
         d[4..8].copy_from_slice(&3u32.to_le_bytes());
         d[28..32].copy_from_slice(&76u32.to_le_bytes());
         d[60..64].copy_from_slice(&196u32.to_le_bytes());
-        for i in [inst(5, 2), inst(6, -1), inst(7, -1)] {
+        for i in [inst(5, 152), inst(6, -1), inst(7, -1)] {
             d.extend(i);
         }
         d.extend([9u8; 48]); // a parked car
@@ -125,7 +120,8 @@ mod tests {
         assert_eq!(word(&r.data, 60), Some(156));
         assert_eq!(word(&r.data, 76 + 28), Some(50));
         assert_eq!(word(&r.data, 116 + 28), Some(70));
-        assert_eq!(i32::from_le_bytes(r.data[76 + 36..76 + 40].try_into().unwrap()), 1); // lod -> new index of b
+        // lan_stream3.ipl: 152 is a placement of LAn.ipl, kept as it is
+        assert_eq!(i32::from_le_bytes(r.data[76 + 36..76 + 40].try_into().unwrap()), 152);
         assert_eq!(&r.data[156..], &[9u8; 48][..]);
     }
 }

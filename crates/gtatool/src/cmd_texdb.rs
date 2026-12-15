@@ -340,21 +340,46 @@ pub fn import_txd(txt: &Path, source: &Path, out: &Path, dry_run: bool, allow_re
     Ok(status)
 }
 
-// Mean RGB difference of two images of one size, 0..255.
+// Difference of two RGBA images of one size, 0..255: the larger of the mean colour difference (each colour weighted by
+// its own alpha: a colour under alpha 0 is never seen) and the mean alpha difference. Opaque pictures: the RGB mean. Gang-tag masks hold their shape in alpha only
+// (DECISIONS 101): with RGB alone, two black masks of different shapes counted as the same picture.
 fn difference(a: &[u8], b: &[u8], width: usize) -> f64 {
+    let seen = |p: &[u8], c: usize| u32::from(p[c]) * u32::from(p[3]) / 255;
     let direct = |flip: bool| {
         let rows = a.len() / (width * 4);
-        let mut sum = 0u64;
+        let (mut colour, mut alpha) = (0u64, 0u64);
         for (y, row) in a.chunks_exact(width * 4).enumerate() {
             let other = &b[(if flip { rows - 1 - y } else { y }) * width * 4..][..width * 4];
             for (p, q) in row.chunks_exact(4).zip(other.chunks_exact(4)) {
-                sum += (0..3).map(|c| u64::from(p[c].abs_diff(q[c]))).sum::<u64>();
+                colour += (0..3).map(|c| u64::from(seen(p, c).abs_diff(seen(q, c)))).sum::<u64>();
+                alpha += u64::from(p[3].abs_diff(q[3]));
             }
         }
-        sum as f64 / (a.len() / 4 * 3) as f64
+        let pixels = (a.len() / 4) as f64;
+        (colour as f64 / (3.0 * pixels)).max(alpha as f64 / pixels)
     };
     // Database rows may be stored either way up, so the better of the two counts.
     direct(false).min(direct(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::difference;
+
+    #[test]
+    fn alpha_counts_and_hidden_colour_does_not() {
+        // 2x1: same black colour, alpha shape differs -> different
+        let mask = [0, 0, 0, 255, 0, 0, 0, 0];
+        let empty = [0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(difference(&mask, &empty, 2) > 20.0); // above the "different" limit of compare
+        // colour under alpha 0 differs, nothing visible differs -> identical
+        let hidden = [200, 10, 90, 0, 5, 5, 5, 0];
+        assert_eq!(difference(&hidden, &empty, 2), 0.0);
+        // opaque pictures: the RGB mean, as before
+        let red = [255, 0, 0, 255, 255, 0, 0, 255];
+        let black = [0, 0, 0, 255, 0, 0, 0, 255];
+        assert!((difference(&red, &black, 2) - 255.0 / 3.0).abs() < 1e-9);
+    }
 }
 
 /// A CSV that says, for every TXD texture, how it relates to the database. Nothing else is written.

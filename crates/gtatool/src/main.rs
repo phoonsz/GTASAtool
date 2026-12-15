@@ -32,6 +32,8 @@
 //! GTASAtool game import  GAMEDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--uv2-in-weights]
 //!                                            PC/PS2 files and TXDs into a PS3 USRDIR (.bak kept)
 //! GTASAtool game minfo   USRDIR [--dry-run] [--always]
+//! GTASAtool game limits  USRDIR [--mapcache]
+//! GTASAtool game build   USRDIR LIST OUT [--mapcache]
 //!                                      mods/models/MINFO.BIN for the game files plus the mods folder
 //! GTASAtool dat info    FILE.dat               data lines, columns and sections of a text .dat
 //! GTASAtool dat export  FILE.dat OUT.csv       one CSV row per data line
@@ -67,9 +69,11 @@ pub struct Options {
     pub allow_structure: bool,
     pub dry_run: bool,
     pub always: bool,
+    pub mapcache: bool,
     pub allow_resize: bool,
     /// game import: translate and import the IPL files too.
     pub with_ipl: bool,
+    pub whole_map: bool,
     /// texdb replace: only images of the row's size.
     pub same_size: bool,
     /// texdb replace: folders searched below their top level.
@@ -113,8 +117,10 @@ usage: GTASAtool <command> ...   (details in README.md)
   texdb delete     DATABASE.txt OUTDIR NAME...
   texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
   texdb compare    DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv
-  game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--uv2-in-weights]
+  game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--whole-map] [--uv2-in-weights]
   game minfo   USRDIR [--dry-run] [--always]    mods/models/MINFO.BIN for the game plus its mods folder
+  game limits  USRDIR [--mapcache]              the map counts of the game plus its mods folder against the PS3 limits
+  game build   USRDIR LIST OUT [--mapcache]     OUT/mods made from scratch: the game's own files + the mods of LIST
   dat info     FILE.dat
   dat export   FILE.dat OUT.csv
   dat import   FILE.dat IN.csv OUT.dat
@@ -191,8 +197,10 @@ fn run(args: Vec<String>) -> Result<u8> {
             "--allow-structure-change" => o.allow_structure = true,
             "--dry-run" => o.dry_run = true,
             "--always" => o.always = true,
+            "--mapcache" => o.mapcache = true,
             "--allow-resize" => o.allow_resize = true,
             "--with-ipl" => o.with_ipl = true,
+            "--whole-map" => o.whole_map = true,
             "--same-size" => o.same_size = true,
             "--recursive" => o.recursive = true,
             "--strip-suffix" => o.strip_suffix = true,
@@ -217,14 +225,16 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
         ("img", "add") if n >= 4 => return cmd_img::add(p(1), p(2), &rest[3..], o),
         ("img", "create") if n >= 3 => return cmd_img::create(p(1), &rest[2..], o),
         ("img", "remove") if n >= 4 => return cmd_img::remove(p(1), p(2), &rest[3..]),
-        ("game", "import") if n >= 3 => return cmd_game::import(p(1), &rest[2..], o.dry_run, o.allow_resize, o.with_ipl, o.target.prepare.uv2_in_weights),
+        ("game", "import") if n >= 3 => return cmd_game::import(p(1), &rest[2..], o.dry_run, o.allow_resize, o.with_ipl, o.whole_map, o.target.prepare.uv2_in_weights),
         ("game", "minfo") if n == 2 => return cmd_game::minfo(p(1), o.dry_run, o.always),
+        ("game", "limits") if n == 2 => return cmd_game::limits(p(1), o.mapcache),
+        ("game", "build") if n == 4 => return cmd_game::build(p(1), p(2), p(3), o.mapcache),
         ("dat", "info") if n == 2 => return cmd_dat::info(p(1)),
         ("dat", "export") if n == 3 => return cmd_dat::export(p(1), p(2)),
         ("dat", "import") if n == 4 => return cmd_dat::import(p(1), p(2), p(3)),
         ("rw", "check") if n == 2 => return cmd_rw::check(p(1)),
         ("rw", "info") if n == 2 => return cmd_rw::info(p(1)),
-        ("dff", "rename") if n >= 5 => return cmd_rw::rename(p(1), p(2), &rest[3..]),
+        ("dff", "rename") if n >= 4 => return cmd_rw::rename(p(1), p(2), &rest[3..]),
         ("dff", "textures") if n == 2 => return cmd_rw::textures(p(1), o),
         ("txd", "export") if n >= 3 => return cmd_rw::txd_export(p(1), p(2), &rest[3..]),
         ("dff", "batch") if n >= 3 => return cmd_rw::batch(p(1), p(2), &rest[3..], &o.target),

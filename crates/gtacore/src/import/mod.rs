@@ -2,4 +2,6 @@
 //! placements, and importing a set of files into a PS3 game folder.
 pub mod adapt;
 pub mod ipl;
+pub mod build;
+pub mod mapfiles;
 pub mod ps3;

@@ -32,6 +32,8 @@ struct Database {
 pub struct Plan {
     archives: Vec<Archive>,
     databases: Vec<Database>,
+    /// Loose game files (text IDE, IPL, path data) and what to write there (`whole_map`).
+    files: Vec<(PathBuf, Vec<u8>)>,
     /// status,where,name,detail
     lines: Vec<[String; 4]>,
 }
@@ -42,7 +44,9 @@ impl Plan {
     }
 
     pub fn changes(&self) -> usize {
-        self.archives.iter().map(|a| a.changed).sum::<usize>() + self.databases.iter().map(|d| d.changed).sum::<usize>()
+        self.archives.iter().map(|a| a.changed).sum::<usize>()
+            + self.databases.iter().map(|d| d.changed).sum::<usize>()
+            + self.files.len()
     }
 
     pub fn summary(&self) -> String {
@@ -53,7 +57,14 @@ impl Plan {
         for d in self.databases.iter().filter(|d| d.changed > 0) {
             s += &format!("texdb {}: {} texture(s) replaced or added\n", d.name, d.changed);
         }
+        if !self.files.is_empty() {
+            s += &format!("{} data file(s) written (IDE, IPL, paths)\n", self.files.len());
+        }
         for (status, text) in [
+            ("added entry", "file(s) the game lacked added to its archives"),
+            ("new id", "model(s) only the source has, given a free id"),
+            ("kept model", "model(s) only the game has, kept defined (its scripts may use them)"),
+            ("dropped model", "model(s) only the game has and its scripts do not use, left out"),
             ("added texture", "missing texture(s) added from the source"),
             ("missing texture", "texture(s) the models need and nobody has (see the report)"),
             ("identical", "already identical"),
@@ -63,6 +74,7 @@ impl Plan {
             ("other size", "texture(s) skipped for a different size"),
             ("other picture", "texture(s) kept because the PS2 has another picture under that name (see the report)"),
             ("conflict", "texture(s) skipped because the sources differ"),
+            ("txd texture", "texture(s) added for one TXD only (NAME_txd), the others keep NAME"),
             ("failed", "failure(s)"),
         ] {
             let n = self.count(status);
@@ -105,15 +117,24 @@ impl Item {
     }
 }
 
-fn items(sources: &[PathBuf]) -> Result<Vec<Item>> {
+fn walk(dir: &Path, deep: bool, files: &mut Vec<PathBuf>) -> Result<()> {
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            files.push(p);
+        } else if deep && p.is_dir() {
+            walk(&p, deep, files)?;
+        }
+    }
+    Ok(())
+}
+
+// `deep`: folders are read with their subfolders (the whole map: DATA/MAPS/LA/...).
+fn items(sources: &[PathBuf], deep: bool) -> Result<Vec<Item>> {
     let mut files = Vec::new();
     for s in sources {
         if s.is_dir() {
-            for e in std::fs::read_dir(s).map_err(|e| format!("{}: {e}", s.display()))?.flatten() {
-                if e.path().is_file() {
-                    files.push(e.path());
-                }
-            }
+            walk(s, deep, &mut files)?;
         } else {
             files.push(s.clone());
         }
@@ -192,10 +213,174 @@ pub fn plan(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ipl: bo
     plan_with(usrdir, sources, allow_resize, with_ipl, Default::default())
 }
 
-/// `plan` with conversion options (e.g. `uv2_in_weights`, DECISIONS 95).
+// The path of a loose source file below its game's DATA folder (["maps", "LA", "LAe.ide"]), if it has one.
+fn below_data(file: &Path) -> Option<Vec<String>> {
+    let parts: Vec<String> = file.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let at = parts.iter().rposition(|p| p.eq_ignore_ascii_case("data"))?;
+    (at + 1 < parts.len()).then(|| parts[at + 1..].to_vec())
+}
+
+// The game's file for a path below DATA, whatever the case of its folders and name; a missing part keeps the source's
+// spelling in lower case.
+fn game_data_file(usrdir: &Path, rel: &[String]) -> (PathBuf, bool) {
+    let mut here = usrdir.join("data");
+    let mut exists = here.is_dir();
+    for part in rel {
+        let hit = if exists {
+            std::fs::read_dir(&here).ok().and_then(|r| r.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part)))
+        } else {
+            None
+        };
+        match hit {
+            Some(e) => here = e.path(),
+            None => {
+                here = here.join(part.to_ascii_lowercase());
+                exists = false;
+            }
+        }
+    }
+    (here, exists)
+}
+
+/// The IDE files the game loads: the IDE lines of data/default.dat and data/gta.dat, in that order (DECISIONS 105:
+/// the PS3 folder also holds IDE files no list names, such as leveldes.ide, whose ids clash with loaded ones).
+pub(crate) fn ide_texts(usrdir: &Path, out: &mut Vec<(PathBuf, String)>) {
+    for list in ["default.dat", "gta.dat"] {
+        let (path, exists) = game_data_file(usrdir, &[list.to_string()]);
+        if !exists {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).lines() {
+            let mut w = line.split('#').next().unwrap_or("").split_whitespace();
+            if !w.next().is_some_and(|k| k.eq_ignore_ascii_case("IDE")) {
+                continue;
+            }
+            let Some(file) = w.next() else { continue };
+            let mut parts: Vec<String> = file.replace('\\', "/").split('/').map(str::to_string).collect();
+            if parts.first().is_some_and(|p| p.eq_ignore_ascii_case("data")) {
+                parts.remove(0);
+            }
+            let (f, exists) = game_data_file(usrdir, &parts);
+            if exists && !out.iter().any(|(p, _)| *p == f) {
+                if let Ok(b) = std::fs::read(&f) {
+                    out.push((f, String::from_utf8_lossy(&b).into_owned()));
+                }
+            }
+        }
+    }
+}
+
+/// The whole map of the source game (`whole_map`): its text IDE and IPL files and the loose data below its DATA folder
+/// are translated to the game's numbering (`import::mapfiles`, DECISIONS 103) and written to the game's files of the
+/// same path; archive entries the game lacks are added; binary IPLs take the same numbering; the PS2 pictures replace
+/// the game's even where they differ.
+struct WholeMap {
+    from: BTreeMap<u32, String>,
+    ids: BTreeMap<String, u32>,
+}
+
+fn whole_map_files(plan: &mut Plan, usrdir: &Path, all: &[Item]) -> Result<WholeMap> {
+    let loose: Vec<(&Item, Vec<String>)> = all.iter().filter(|i| i.entry.is_none()).filter_map(|i| below_data(&i.file).map(|r| (i, r))).collect();
+    let mut source = crate::import::mapfiles::Numbering::default();
+    let mut texts = BTreeMap::new();
+    for (item, _) in loose.iter().filter(|(i, _)| lower(&i.name).ends_with(".ide")) {
+        let text = String::from_utf8_lossy(&item.read()?).into_owned();
+        source.add_text(&text);
+        texts.insert(item.file.clone(), text);
+    }
+    let mut game_ides = Vec::new();
+    ide_texts(usrdir, &mut game_ides);
+    let mut target = crate::import::mapfiles::Numbering::default();
+    for (_, t) in &game_ides {
+        target.add_text(t);
+    }
+    let (ids, fresh) = crate::import::mapfiles::assign(&source, &target);
+    // the game's mission scripts: a game-only model stays defined only when they may ask for its id (DECISIONS 104)
+    let mut script = Vec::new();
+    let mut have_script = false;
+    if let Ok(rd) = std::fs::read_dir(game_data_file(usrdir, &["script".to_string()]).0) {
+        for e in rd.flatten() {
+            let n = lower(&e.file_name().to_string_lossy());
+            if n.ends_with(".scm") || (n.starts_with("script") && n.ends_with(".img")) {
+                script.extend(std::fs::read(e.path()).unwrap_or_default());
+                have_script = true;
+            }
+        }
+    }
+    let mut written = BTreeMap::new();
+    for name in &fresh {
+        plan.note("new id", "data", name, format!("id {}", ids[name]));
+    }
+    for (item, rel) in &loose {
+        let name = lower(&item.name);
+        let (path, exists) = game_data_file(usrdir, rel);
+        let old = if exists { std::fs::read(&path).unwrap_or_default() } else { Vec::new() };
+        let shown = rel.join("/");
+        let data = if name.ends_with(".ide") {
+            let own = if exists { String::from_utf8_lossy(&old).into_owned() } else { String::new() };
+            let mut kept = crate::import::mapfiles::target_only(&own, &source);
+            kept.retain(|(_, line)| {
+                let model = line.split(',').nth(1).unwrap_or("").trim().to_string();
+                let id = line.split(',').next().and_then(|i| i.trim().parse::<u32>().ok()).unwrap_or(0);
+                let keep = !have_script || crate::import::mapfiles::script_may_use(&script, id);
+                plan.note(if keep { "kept model" } else { "dropped model" }, &shown, &model, if keep { "defined only by the game" } else { "defined only by the game, not in its scripts" });
+                keep
+            });
+            let text = crate::import::mapfiles::ide(&texts[&item.file], &source, &ids, &kept);
+            written.insert(lower(&path.to_string_lossy()), crate::import::mapfiles::atomic_models(&text));
+            text
+        } else if name.ends_with(".ipl") {
+            let (text, unknown) = crate::import::mapfiles::ipl(&String::from_utf8_lossy(&item.read()?), &ids);
+            if unknown > 0 {
+                plan.note("ipl", &shown, &item.name, format!("{unknown} placement(s) of models no IDE defines, kept as they are"));
+            }
+            text
+        } else {
+            let data = item.read()?;
+            if exists && same_bytes(&data, &old) {
+                plan.note("identical", &shown, &item.name, "");
+            } else {
+                plan.note(if exists { "replaced" } else { "new data file" }, &shown, &item.name, "");
+                plan.files.push((path, data));
+            }
+            continue;
+        };
+        let bytes = crate::import::mapfiles::with_line_ends(&data, if exists { &old } else { b"" });
+        if exists && bytes == old {
+            plan.note("identical", &shown, &item.name, "");
+        } else {
+            plan.note(if exists { "replaced" } else { "new data file" }, &shown, &item.name, "");
+            plan.files.push((path, bytes));
+        }
+    }
+    let mut atomics = 0;
+    for (path, text) in &game_ides {
+        atomics += written.get(&lower(&path.to_string_lossy())).copied().unwrap_or_else(|| crate::import::mapfiles::atomic_models(text));
+    }
+    if atomics > crate::import::mapfiles::ATOMIC_MODELS {
+        return Err(format!("the IDE files would define {atomics} map models; the game has room for {} (DECISIONS 104)", crate::import::mapfiles::ATOMIC_MODELS));
+    }
+    plan.note("status", "data", "map models", format!("{atomics} of {}", crate::import::mapfiles::ATOMIC_MODELS));
+    Ok(WholeMap { from: source.by_id, ids })
+}
+
+/// `plan` with conversion options (e.g. `uv2_in_weights`, DECISIONS 95) and `whole_map` (see `WholeMap`).
 pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ipl: bool, prepare: convert::PrepareOptions) -> Result<Plan> {
+    plan_full(usrdir, sources, allow_resize, with_ipl, false, false, prepare)
+}
+
+pub fn plan_full(
+    usrdir: &Path,
+    sources: &[PathBuf],
+    allow_resize: bool,
+    with_ipl: bool,
+    whole_map: bool,
+    add_new: bool,
+    prepare: convert::PrepareOptions,
+) -> Result<Plan> {
+    let with_ipl = with_ipl || whole_map;
     let texdb = usrdir.join("texdb");
-    let mut plan = Plan { archives: Vec::new(), databases: Vec::new(), lines: Vec::new() };
+    let mut plan = Plan { archives: Vec::new(), databases: Vec::new(), files: Vec::new(), lines: Vec::new() };
     for (name, database) in IMAGES {
         let path = texdb.join(name);
         if path.is_file() {
@@ -212,12 +397,16 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
         return Err(format!("{} is not a PS3 game folder (choose USRDIR, the one that holds texdb)", usrdir.display()));
     }
 
-    let all = items(sources)?;
+    let all = items(sources, whole_map)?;
+    let map = if whole_map { Some(whole_map_files(&mut plan, usrdir, &all)?) } else { None };
     let mut source_ides: BTreeMap<PathBuf, Option<IdeMaps>> = BTreeMap::new();
     let mut target_ide: Option<IdeMaps> = None;
     // Texture name -> database that should get it if the game has none: what the imported models ask for.
     let mut needed: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     for item in all.iter().filter(|i| !lower(&i.name).ends_with(".txd")) {
+        if map.is_some() && item.entry.is_none() && below_data(&item.file).is_some() {
+            continue; // written by whole_map_files
+        }
         let name = lower(&item.name);
         let is_ipl = name.ends_with(".ipl");
         if is_ipl && !with_ipl {
@@ -238,6 +427,49 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
             .filter_map(|(k, a)| a.data.find(&item.name).map(|i| (k, i)))
             .collect();
         if targets.is_empty() {
+            // add_new: a mod that brings models of its own (game build new-map, DECISIONS 109); its loose files too.
+            if map.is_some() && !item.origin.is_empty() || add_new && !is_ipl {
+                // An entry the game lacks: into the game archive of the same name, else gta3.img.
+                let Some(k) = plan.archives.iter().position(|a| a.name == item.origin).or_else(|| plan.archives.iter().position(|a| a.name == "gta3.img"))
+                else {
+                    plan.note("new file", &item.origin, &item.name, "no archive to add it to");
+                    continue;
+                };
+                let at = plan.archives[k].name;
+                let source = item.read()?;
+                let data = if let (true, Some(m)) = (is_ipl, &map) {
+                    match crate::import::ipl::remap(&source, &m.from, &m.ids) {
+                        Some(r) => {
+                            if r.dropped > 0 {
+                                plan.note("ipl dropped", at, &item.name, format!("{} placement(s) of models the game lacks", r.dropped));
+                            }
+                            r.data
+                        }
+                        None => source,
+                    }
+                } else if name.ends_with(".dff") {
+                    let c = convert::prepare_for_target(&item.name, &source, convert::Target::Mobile, prepare);
+                    if !c.ok {
+                        plan.note("failed", at, &item.name, c.error);
+                        continue;
+                    }
+                    if at != "player.img" {
+                        let database = IMAGES.iter().find(|(n, _)| *n == at).map_or("gta3", |i| i.1);
+                        if let Ok(m) = mesh::load_dff(&c.data) {
+                            for t in m.texture_names().iter().filter(|t| !t.is_empty()) {
+                                needed.entry(lower(t)).or_insert((item.name.clone(), database));
+                            }
+                        }
+                    }
+                    c.data
+                } else {
+                    source
+                };
+                plan.archives[k].data.add(&item.name, data)?;
+                plan.archives[k].changed += 1;
+                plan.note("added entry", at, &item.name, "");
+                continue;
+            }
             plan.note("new file", &item.origin, &item.name, "");
             continue;
         }
@@ -251,6 +483,20 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
             }
             let data = if is_ipl {
                 // The ids are another game's: translate them by model name with the IDE files of both games.
+                if let Some(m) = &map {
+                    match crate::import::ipl::remap(&source, &m.from, &m.ids) {
+                        Some(r) => {
+                            if r.dropped > 0 {
+                                plan.note("ipl dropped", at, &item.name, format!("{} placement(s) of models the game lacks", r.dropped));
+                            }
+                            r.data
+                        }
+                        None => {
+                            plan.note("ipl", at, &item.name, "not a plain binary IPL, kept");
+                            continue;
+                        }
+                    }
+                } else {
                 let Some((from, _)) = ide_of(&mut source_ides, &item.file) else {
                     plan.note("ipl", at, &item.name, "no DATA folder with IDE files next to the source, kept");
                     continue;
@@ -271,6 +517,7 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
                         plan.note("ipl", at, &item.name, "not a plain binary IPL, kept");
                         continue;
                     }
+                }
                 }
             } else if name.ends_with(".dff") {
                 let target = if convert::classify_dff(&old) == convert::DffKind::MobileNative {
@@ -321,9 +568,12 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
     }
     needed.retain(|name, _| !plan.databases.iter().any(|d| d.rows.contains_key(name)));
 
-    // (database, row) -> the image for it (None when two sources disagree) and whether a PS2 TXD gave it.
-    let mut rows: BTreeMap<(usize, usize), (Option<ImageRGBA>, bool)> = BTreeMap::new();
-    let mut missing: BTreeMap<String, Option<ImageRGBA>> = BTreeMap::new();
+    // (database, row holding the picture) -> every source picture that ends there: (TXD name, image, whether a PS2
+    // TXD gave it, the row the TXD matched: the picture row itself or an affiliate pointing to it).
+    let mut rows: BTreeMap<(usize, usize), Vec<(String, ImageRGBA, bool, usize)>> = BTreeMap::new();
+    let mut new_txd: Vec<(usize, usize, String, ImageRGBA)> = Vec::new();
+    // name -> (TXD, picture) of every source that has it
+    let mut missing: BTreeMap<String, Vec<(String, ImageRGBA)>> = BTreeMap::new();
     for item in all.iter().filter(|i| lower(&i.name).ends_with(".txd")) {
         let stem = item.name[..item.name.len() - 4].to_string();
         let (is_ps2, dict) = match item.read().and_then(|b| Ok((crate::identify::file_origin(&item.name, &b) == Some("PS2"), txd::read(&b)?))) {
@@ -336,13 +586,11 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
         for t in dict.textures {
             let (short, long) = (lower(&t.name), lower(&format!("{stem}_{}", t.name)));
             if needed.contains_key(&short) {
-                let slot = missing.entry(short).or_insert_with(|| Some(t.image.clone()));
-                if slot.as_ref().is_some_and(|i| *i != t.image) {
-                    *slot = None;
-                }
+                missing.entry(short).or_default().push((lower(&stem), t.image.clone()));
                 continue;
             }
             let mut found = false;
+            let mut broken = Vec::new();
             for (k, d) in plan.databases.iter().enumerate() {
                 // The player's rows are txd_texture; its plain names would be another model's texture. Textures from
                 // an archive named like a game one stay in that archive's database.
@@ -351,34 +599,67 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
                 if own.map_or(player && !d.rows.contains_key(&long), |(_, database)| *database != d.name) {
                     continue;
                 }
-                let Some(&row) = d.rows.get(&long).or_else(|| d.rows.get(&short)) else { continue };
+                // The row the game reads for this TXD: NAME_<txd> when NAME has hassibling=1 (GetTexture, DECISIONS 105).
+                let sibling = d.rows.get(&short).filter(|&&r| d.data.property_of(r, "hassibling").is_some_and(|v| v != "0"));
+                let own_row = sibling.and_then(|_| d.rows.get(&format!("{short}_{}", lower(&stem))));
+                let Some(&row) = d.rows.get(&long).or(own_row).or_else(|| d.rows.get(&short)) else { continue };
                 found = true;
-                if d.data.is_affiliate(row) {
+                if add_new {
+                    // A TXD the mod brings: the game's row stays for the game's TXDs (DECISIONS 109).
+                    new_txd.push((k, row, lower(&stem), t.image.clone()));
                     continue;
                 }
-                match rows.get_mut(&(k, row)) {
-                    Some((slot, ps2)) => {
-                        if slot.as_ref().is_some_and(|i| *i != t.image) {
-                            *slot = None;
-                        }
-                        *ps2 |= is_ps2;
-                    }
-                    None => {
-                        rows.insert((k, row), (Some(t.image.clone()), is_ps2));
-                    }
-                }
+                // An affiliate has no picture of its own: its TXD's picture goes with the row it points to (DECISIONS 108).
+                let Some(root) = (if d.data.is_affiliate(row) { d.data.affiliate_root_of(row) } else { Some(row) }) else {
+                    broken.push((d.name, t.name.clone()));
+                    continue;
+                };
+                rows.entry((k, root)).or_default().push((lower(&stem), t.image.clone(), is_ps2, row));
+            }
+            for (at, name) in broken.drain(..) {
+                plan.note("failed", at, &name, "the game's row points to a missing row");
             }
             if !found {
                 plan.note("unused texture", &item.name, &t.name, "not in the database and no imported model asks for it");
             }
         }
     }
-    for ((k, row), (image, from_ps2)) in rows {
+    for (k, row, stem, image) in new_txd {
+        let d = &plan.databases[k];
+        let root = if d.data.is_affiliate(row) { d.data.affiliate_root_of(row) } else { Some(row) };
+        let same = root.is_some_and(|r| d.data.entries[r].line.contains(&format!("img={:08x}", image_hash(&image))));
+        let (at, name) = (d.name, d.data.entries[row].name.clone());
+        if same {
+            plan.note("identical", at, &name, format!("{stem}.txd"));
+        } else {
+            add_child(&mut plan, k, row, &name, &stem, &image)?;
+        }
+    }
+    for ((k, row), sources) in rows {
         let (at, name) = (plan.databases[k].name, plan.databases[k].data.entries[row].name.clone());
-        let Some(image) = image else {
+        // Distinct pictures, the one most TXDs give first (ties: the first read).
+        let mut pictures: Vec<(ImageRGBA, Vec<(String, usize)>, bool)> = Vec::new();
+        for (stem, image, ps2, own) in sources {
+            match pictures.iter_mut().find(|p| p.0 == image) {
+                Some(p) => {
+                    p.1.push((stem, own));
+                    p.2 |= ps2;
+                }
+                None => pictures.push((image, vec![(stem, own)], ps2)),
+            }
+        }
+        pictures.sort_by_key(|p| std::cmp::Reverse(p.1.len()));
+        // A row already named NAME_<txd> (matched first, above) with no affiliates has nobody to split with.
+        let is_child = pictures.iter().all(|p| p.1.iter().all(|(stem, own)| *own == row && lower(&name).ends_with(&format!("_{stem}"))));
+        if pictures.len() > 1 && is_child {
             plan.note("conflict", at, &name, "");
             continue;
-        };
+        }
+        let mut pictures = pictures.into_iter();
+        let (image, first_stems, from_ps2) = pictures.next().expect("a row has a source");
+        // The rest go to rows of their TXDs (DECISIONS 105): the game asks for NAME_<txd> first when NAME has
+        // hassibling=1.
+        let mut children: Vec<(ImageRGBA, Vec<(String, usize)>)> = pictures.map(|p| (p.0, p.1)).collect();
         let d = &mut plan.databases[k];
         if d.data.entries[row].line.contains(&format!("img={:08x}", image_hash(&image))) {
             plan.note("identical", at, &name, "");
@@ -386,28 +667,59 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
             let detail = format!("database {}x{}, source {}x{}", d.data.width_of(row), d.data.height_of(row), image.width, image.height);
             plan.note("other size", at, &name, detail);
         } else if let Some(gap) =
-            d.data.decode(row).ok().filter(|_| from_ps2).map(|old| picture_gap(&old, &image)).filter(|&g| g > SAME_PICTURE)
+            d.data.decode(row).ok().filter(|_| from_ps2 && !whole_map).map(|old| picture_gap(&old, &image)).filter(|&g| g > SAME_PICTURE)
         {
             // The PS2 has other pictures under names the PS3 uses for its own (a plain "yellow" against a helipad "H").
-            // Only PS2 dictionaries are judged: a PC or edited TXD with another picture is a retexture and goes in.
-            plan.note("other picture", at, &name, format!("differs by {gap:.0} of 255 from the game's texture, kept"));
+            // Only PS2 dictionaries are judged: a PC or edited TXD with another picture is a retexture. The game's
+            // picture stays for everyone else; the PS2 TXDs get theirs as NAME_<txd>.
+            plan.note("other picture", at, &name, format!("differs by {gap:.0} of 255 from the game's texture, kept for other TXDs"));
+            children.insert(0, (image, first_stems));
         } else {
             d.data.replace(row, image, None)?;
             d.changed += 1;
             plan.note("replaced", at, &name, "");
         }
+        for (image, stems) in children {
+            for (stem, own) in stems {
+                // The TXD's own row NAME_<txd> as an affiliate becomes a picture row; a shared row (the base NAME,
+                // affiliate or not) stays for the other TXDs and this one gets NAME_<txd> beside it.
+                let own_name = plan.databases[k].data.entries[own].name.clone();
+                if own != row && lower(&own_name).ends_with(&format!("_{stem}")) {
+                    own_picture(&mut plan, k, own, &stem, &image)?;
+                } else {
+                    add_child(&mut plan, k, own, &own_name, &stem, &image)?;
+                }
+            }
+        }
     }
     for (name, (model, database)) in needed {
         let target = plan.databases.iter().position(|d| d.name == database).or_else(|| plan.databases.iter().position(|d| d.name == "gta3"));
-        match (missing.remove(&name), target) {
-            (Some(Some(image)), Some(k)) => {
-                plan.databases[k].data.add(&name, image, None)?;
+        match (missing.remove(&name).unwrap_or_default(), target) {
+            (found, Some(k)) if !found.is_empty() => {
+                // The picture most TXDs give takes NAME (ties: the first read); a TXD with another picture gets
+                // NAME_<txd> (DECISIONS 105, 109).
+                let mut pictures: Vec<(ImageRGBA, Vec<String>)> = Vec::new();
+                for (stem, image) in found {
+                    match pictures.iter_mut().find(|p| p.0 == image) {
+                        Some(p) => p.1.push(stem),
+                        None => pictures.push((image, vec![stem])),
+                    }
+                }
+                pictures.sort_by_key(|p| std::cmp::Reverse(p.1.len()));
+                let mut pictures = pictures.into_iter();
+                let (image, _) = pictures.next().expect("not empty");
+                let row = plan.databases[k].data.add(&name, image, None)?;
                 plan.databases[k].changed += 1;
                 let at = plan.databases[k].name;
                 plan.note("added texture", at, &name, format!("needed by {model}"));
+                for (image, stems) in pictures {
+                    for stem in stems {
+                        add_child(&mut plan, k, row, &name, &stem, &image)?;
+                    }
+                }
             }
             (found, _) => {
-                let why = if found.is_some() { "the sources hold different images of it" } else { "not in the sources" };
+                let why = if found.is_empty() { "not in the sources" } else { "no database to add it to" };
                 plan.note("missing texture", database, &name, format!("needed by {model}; {why}"));
             }
         }
@@ -415,8 +727,67 @@ pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ip
     Ok(plan)
 }
 
+/// Gives the TXD `stem` its own picture of the texture `name` (row `row` of database `k`): a row NAME_<stem>, and
+/// hassibling=1 on NAME, as the game's own databases do (DECISIONS 105). The game looks for NAME_<current TXD> when
+/// any row named NAME has hassibling=1 (TextureDatabaseRuntime::GetTexture, PS3 0x81f84).
+fn add_child(plan: &mut Plan, k: usize, row: usize, name: &str, stem: &str, image: &ImageRGBA) -> Result<()> {
+    let child = format!("{name}_{stem}");
+    let d = &mut plan.databases[k];
+    let at = d.name;
+    match d.data.find_by_name(&child) {
+        Some(i) if d.data.is_affiliate(i) => return own_picture(plan, k, i, stem, image),
+        Some(i) => d.data.replace(i, image.clone(), None)?,
+        None => {
+            d.data.add(&child, image.clone(), None)?;
+        }
+    }
+    if d.data.property_of(row, "hassibling").is_none() {
+        d.data.set_property_of(row, "hassibling", "1");
+    }
+    d.changed += 1;
+    plan.note("txd texture", at, &child, format!("{stem}.txd has another picture of {name}"));
+    Ok(())
+}
+
+/// The affiliate row `own` (NAME_<stem> pointing to another row) becomes a row with its own picture, same name and
+/// flags: the game crashes when an affiliate row also carries a picture, so the row is replaced (DECISIONS 108).
+fn own_picture(plan: &mut Plan, k: usize, own: usize, stem: &str, image: &ImageRGBA) -> Result<()> {
+    let d = &mut plan.databases[k];
+    let at = d.name;
+    let name = d.data.entries[own].name.clone();
+    // Two TXDs of one name (in different archives) reach the same row: the second finds it already turned.
+    let Some(own) = d.data.find_by_name(&name).filter(|&i| d.data.is_affiliate(i)) else {
+        let i = d.data.find_by_name(&name).ok_or_else(|| format!("{name}: row lost"))?;
+        d.data.replace(i, image.clone(), None)?;
+        plan.note("txd texture", at, &name, format!("{stem}.txd again: the last one read is kept"));
+        return Ok(());
+    };
+    let sibling = d.data.property_of(own, "hassibling");
+    d.data.erase(own);
+    let new = d.data.add(&name, image.clone(), None)?;
+    if let Some(v) = sibling {
+        d.data.set_property_of(new, "hassibling", &v);
+    }
+    d.changed += 1;
+    plan.note("txd texture", at, &name, format!("{stem}.txd has its own picture; the game's row pointed to another"));
+    Ok(())
+}
+
 /// Writes what the plan holds. The first original of every changed file stays as .bak.
 pub fn apply(plan: &Plan) -> Result<()> {
+    for (path, data) in &plan.files {
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if path.is_file() {
+            let mut backup = path.clone().into_os_string();
+            backup.push(".bak");
+            if !Path::new(&backup).exists() {
+                std::fs::copy(path, &backup).map_err(fail)?;
+            }
+        } else if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        std::fs::write(path, data).map_err(fail)?;
+    }
     for d in plan.databases.iter().filter(|d| d.changed > 0) {
         d.data.save_in_place(true)?;
     }

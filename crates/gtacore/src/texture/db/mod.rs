@@ -435,7 +435,7 @@ impl TextureDatabase {
             return Err("Texture name cannot contain quotes".into());
         }
         if self.find_by_name(name).is_some() {
-            return Err("A texture with this name already exists".into());
+            return Err(format!("A texture named \"{name}\" already exists"));
         }
         if !image.valid() {
             return Err("Image is invalid".into());
