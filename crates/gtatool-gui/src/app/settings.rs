@@ -1,4 +1,4 @@
-//! The Settings menu's choices, kept in gtatool-gui-settings.txt beside the program (one key=value per line).
+//! The Settings menu's choices, kept in GTASAtool-settings.txt beside the program (one key=value per line).
 use super::App;
 use crate::text::Language;
 use crate::views::{apply_theme, Theme};
@@ -11,7 +11,7 @@ pub struct Settings {
 }
 
 fn settings_file() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.with_file_name("gtatool-gui-settings.txt"))
+    Some(std::env::current_exe().ok()?.with_file_name("GTASAtool-settings.txt"))
 }
 
 impl App {

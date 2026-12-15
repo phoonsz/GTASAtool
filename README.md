@@ -1,55 +1,55 @@
-# GtaTools
+# GTASAtool
 
 Tools for GTA San Andreas files of PC, PS2, PS3 and mobile: IMG archives, DFF models, TXD textures, COL collision and the
 mobile / PS3 texture databases (`.txt/.dat/.toc/.tmb`).
 
 ```text
-gtatool        command line, windows / linux / macos
-GtaToolGui     window (dear imgui + directx 11), windows only, english / russian
+GTASAtool        command line, windows / linux / macos
+GTASAtoolGui     window (dear imgui + directx 11), windows only, english / russian
 ```
 
 both use the same core (`crates/gtacore`), so everything the gui does goes through the same checks as the command line.
 
-GtaTools grew out of [MobileTexDBEditor](https://github.com/rod1onov98/MobileTexDBEditor) by rod1onov98; see [credits](#credits).
+GTASAtool grew out of [MobileTexDBEditor](https://github.com/rod1onov98/MobileTexDBEditor) by rod1onov98; see [credits](#credits).
 
-# gtatool
+# GTASAtool
 
 ```text
-gtatool detect  FILE                      what kind of file it is, and whether it passes checks
-gtatool img info     ARCHIVE.img                             which version it is made for (docs/FORMATS.md)
-gtatool img list     ARCHIVE.img
-gtatool img validate ARCHIVE.img
-gtatool img extract  ARCHIVE.img OUTDIR [NAME...]
-gtatool img replace  ARCHIVE.img OUT.img FILE... [--allow-structure-change] [--force] [--target pc|mobile|ps2]
-gtatool img add      ARCHIVE.img OUT.img FILE... [--target pc|mobile|ps2]
-gtatool img remove   ARCHIVE.img OUT.img NAME...
-gtatool img rebuild  ARCHIVE.img OUT.img [--force]
-gtatool img create   OUT.img FILE|FOLDER... --target pc|mobile [--skinned keep|native] [--force]
-gtatool rw check     FILE.dff|FILE.txd     renderware chunk-tree check
-gtatool rw info      FILE.dff              mobile native geometry: attributes, vertex buffer, position range
-gtatool dff convert  IN.dff OUT.dff pc|mobile
-gtatool dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]   the TXD the IDE gives the model, where it is, and its textures
-gtatool dat info     FILE.dat                                text .dat: data lines and sections
-gtatool dat export   FILE.dat OUT.csv                        one csv row per data line
-gtatool game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl]   PC/PS2 files into a PS3 game
-gtatool dff rename   IN.dff OUT.dff OLD=NEW...               change the texture names a model asks for
-gtatool dat import   FILE.dat IN.csv OUT.dat                 apply the edited csv (empty line number adds a row, -N deletes)
-gtatool texdb compare  DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv   TXD textures against the database
-gtatool texdb list     DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]
-gtatool texdb validate DATABASE.txt
-gtatool texdb export   DATABASE.txt OUTDIR [NAME...]          png per texture (windows)
-gtatool texdb replace  DATABASE.txt OUTDIR FILE|FOLDER...     replace by image name (windows)
-gtatool texdb add      DATABASE.txt OUTDIR FILE|FOLDER...     new texture from image (windows)
-gtatool texdb delete   DATABASE.txt OUTDIR NAME...
-gtatool texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
+GTASAtool detect  FILE                      what kind of file it is, and whether it passes checks
+GTASAtool img info     ARCHIVE.img                             which version it is made for (docs/FORMATS.md)
+GTASAtool img list     ARCHIVE.img
+GTASAtool img validate ARCHIVE.img
+GTASAtool img extract  ARCHIVE.img OUTDIR [NAME...]
+GTASAtool img replace  ARCHIVE.img OUT.img FILE... [--allow-structure-change] [--force] [--target pc|mobile|ps2]
+GTASAtool img add      ARCHIVE.img OUT.img FILE... [--target pc|mobile|ps2]
+GTASAtool img remove   ARCHIVE.img OUT.img NAME...
+GTASAtool img rebuild  ARCHIVE.img OUT.img [--force]
+GTASAtool img create   OUT.img FILE|FOLDER... --target pc|mobile [--skinned keep|native] [--force]
+GTASAtool rw check     FILE.dff|FILE.txd     renderware chunk-tree check
+GTASAtool rw info      FILE.dff              mobile native geometry: attributes, vertex buffer, position range
+GTASAtool dff convert  IN.dff OUT.dff pc|mobile
+GTASAtool dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]   the TXD the IDE gives the model, where it is, and its textures
+GTASAtool dat info     FILE.dat                                text .dat: data lines and sections
+GTASAtool dat export   FILE.dat OUT.csv                        one csv row per data line
+GTASAtool game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl]   PC/PS2 files into a PS3 game
+GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...               change the texture names a model asks for
+GTASAtool dat import   FILE.dat IN.csv OUT.dat                 apply the edited csv (empty line number adds a row, -N deletes)
+GTASAtool texdb compare  DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv   TXD textures against the database
+GTASAtool texdb list     DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]
+GTASAtool texdb validate DATABASE.txt
+GTASAtool texdb export   DATABASE.txt OUTDIR [NAME...]          png per texture (windows)
+GTASAtool texdb replace  DATABASE.txt OUTDIR FILE|FOLDER...     replace by image name (windows)
+GTASAtool texdb add      DATABASE.txt OUTDIR FILE|FOLDER...     new texture from image (windows)
+GTASAtool texdb delete   DATABASE.txt OUTDIR NAME...
+GTASAtool texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
 ```
 
 writes never change the input; results go to a new file. exit code 0 = ok, 1 = validation problems, 2 = error.
-`gtatool` with no arguments prints every command.
+`GTASAtool` with no arguments prints every command.
 
 `--target` converts dffs to the platform of the archive when needed (mobile native geometry <-> pc). skinned pc models are kept as they are for mobile (the game's player / clothing models are stored that way) unless `--skinned native` is given. see `DECISIONS.md` for how each case was worked out.
 
-# GtaToolGui
+# GTASAtoolGui
 
 Opening a text `.dat` file shows it as a table: edit cells, duplicate or delete rows, undo (Ctrl+Z), export and import CSV. Save keeps a `.bak`.
 
@@ -84,7 +84,7 @@ Settings   theme (dark, dark grey, light),
 ```
 
 Texture names the model asks for (dff panel): each material of a model names the texture it draws with. Type another
-name and press Apply names to point that part at another texture (as `gtatool dff rename`); the model entry is
+name and press Apply names to point that part at another texture (as `GTASAtool dff rename`); the model entry is
 changed in the open img, and saving writes it.
 
 nothing is written until you save. replacing or adding files goes through the same checks as the command line; the two options in the dialog are the `--allow-structure-change` and `--force` switches.
@@ -105,7 +105,7 @@ Delete          remove / delete selected
 # building
 
 ```text
-cargo build --release      gtatool.exe, GtaToolGui.exe, gtatool_gui_shot.exe in target/release
+cargo build --release      GTASAtool.exe, GTASAtoolGui.exe, gtatool_gui_shot.exe in target/release
 cargo test --release
 ```
 
@@ -216,7 +216,7 @@ an affiliate row in the txt looks like `"smokeII_3" "affiliate=smoke"`. it has n
 
 ## how texdb is read
 
-first GtaToolGui opens `.txt` file and takes its basename.
+first GTASAtoolGui opens `.txt` file and takes its basename.
 
 then it searches same directory for matching platform databases:
 
@@ -227,7 +227,7 @@ then it searches same directory for matching platform databases:
 
 `.toc` contains dat size and offsets for texture records.
 
-GtaToolGui checks toc/dat size, reads texture record headers and uses data from txt to build texture list.
+GTASAtoolGui checks toc/dat size, reads texture record headers and uses data from txt to build texture list.
 
 for preview it tries available platform databases until texture can be decoded.
 
@@ -241,7 +241,7 @@ mobile texture packs are not same thing as normal pc renderware txd workflow. he
 
 that's why replacing texture is not just "open txd and save image" — dat and toc need to stay synchronized with txt entries and record offsets.
 
-GtaToolGui handles this rebuild automatically.
+GTASAtoolGui handles this rebuild automatically.
 
 ## limitations
 
@@ -258,7 +258,7 @@ converted files are checked by reading them back, not in every game on every con
 
 ## Importing PC or PS2 files into a PS3 game
 
-GUI: Tools > Import PC/PS2 files into a PS3 game... CLI: `gtatool game import USRDIR SOURCE.img|FOLDER... [--dry-run] [--allow-resize] [--with-ipl]`. Models, collision, animations and data go into the game's IMG entries of the same name (PS2 models are converted); textures go into the texture databases. A texture whose size differs is skipped unless `--allow-resize` (GUI: a tick box in the preview of the import); a texture from a PS2 dictionary whose picture differs a lot from the game's under the same name is kept as the game has it (DECISIONS 84). Textures from PC or edited dictionaries always go in, so retextures work (DECISIONS 89). models/MINFO.BIN is only made anew with `--minfo` (GUI: the Settings option). IPL map files are not imported unless `--with-ipl` (the PS3 map is the PC one). Nothing is written with `--dry-run`; ps3-import-report.csv lists every file. First originals are kept as .bak.
+GUI: Tools > Import PC/PS2 files into a PS3 game... CLI: `GTASAtool game import USRDIR SOURCE.img|FOLDER... [--dry-run] [--allow-resize] [--with-ipl]`. Models, collision, animations and data go into the game's IMG entries of the same name (PS2 models are converted); textures go into the texture databases. A texture whose size differs is skipped unless `--allow-resize` (GUI: a tick box in the preview of the import); a texture from a PS2 dictionary whose picture differs a lot from the game's under the same name is kept as the game has it (DECISIONS 84). Textures from PC or edited dictionaries always go in, so retextures work (DECISIONS 89). models/MINFO.BIN is only made anew with `--minfo` (GUI: the Settings option). IPL map files are not imported unless `--with-ipl` (the PS3 map is the PC one). Nothing is written with `--dry-run`; ps3-import-report.csv lists every file. First originals are kept as .bak.
 
 # tested
 
@@ -269,15 +269,15 @@ use generated files only; no game file is part of this project.
 
 # credits
 
-- **[MobileTexDBEditor](https://github.com/rod1onov98/MobileTexDBEditor) by rod1onov98** (MIT): GtaTools started from
+- **[MobileTexDBEditor](https://github.com/rod1onov98/MobileTexDBEditor) by rod1onov98** (MIT): GTASAtool started from
   it. The texture database code and the texture views still descend from it and carry its licence
   (`crates/gtacore/src/texture/LICENSE-MobileTexDBEditor`, `crates/gtatool-gui/LICENSE-MobileTexDBEditor`).
 - **[PowerVR Native SDK](https://github.com/powervr-graphics/Native_SDK)** by Imagination Technologies (MIT): the block
   rules of the PVRTC decoders (notice in `crates/gtacore/src/texture/pvrtc2.rs`).
 - **[DragonFF](https://github.com/Parik27/DragonFF)** and **[librw](https://github.com/aap/librw)**: references for how
-  the RenderWare formats are laid out and for checking results. No code of theirs is part of GtaTools.
+  the RenderWare formats are laid out and for checking results. No code of theirs is part of GTASAtool.
 - **Magic.TXD**: the model for the texture functions. **gta-img** and **IMG Console**: compared with for the archive
-  rules. No code of theirs is part of GtaTools.
+  rules. No code of theirs is part of GTASAtool.
 - [Dear ImGui](https://github.com/ocornut/imgui), [imgui-rs](https://github.com/imgui-rs/imgui-rs) and
   [windows-rs](https://github.com/microsoft/windows-rs): see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES.md).
 

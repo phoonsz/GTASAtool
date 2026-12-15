@@ -1,4 +1,4 @@
-//! Development tool: runs the gtatool GUI without a window or GPU and writes screenshots as PPM. Dialogs are answered
+//! Development tool: runs the GTASAtool GUI without a window or GPU and writes screenshots as PPM. Dialogs are answered
 //! from a script, textures live in memory, ImGui's draw lists are rasterised in software.
 //!
 //!   gtatool_gui_shot FONT.ttf SCRIPT...

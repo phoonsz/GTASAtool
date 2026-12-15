@@ -1,39 +1,39 @@
-//! gtatool: command line for GTA SA mobile / SA-MP / PC files, built on the same core as GtaToolGui. Image files
+//! GTASAtool: command line for GTA SA mobile / SA-MP / PC files, built on the same core as GTASAtoolGui. Image files
 //! (PNG/JPG/BMP in texdb export/replace/add) need Windows: they use the Windows Imaging Component.
 //!
 //! ```text
-//! gtatool detect  FILE                      what kind of file it is, and whether it passes checks
-//! gtatool img list     ARCHIVE.img
-//! gtatool img validate ARCHIVE.img
-//! gtatool img rebuild  ARCHIVE.img OUT.img [--force]   rewrites the archive; refuses if unlisted data would be lost
-//! gtatool img extract  ARCHIVE.img OUTDIR [NAME...]
-//! gtatool img replace  ARCHIVE.img OUT.img FILE... [--allow-structure-change] [--force] [--target pc|mobile] [--skinned keep|native]
-//! gtatool img add      ARCHIVE.img OUT.img FILE... [--target pc|mobile] [--skinned keep|native]
-//! gtatool img remove   ARCHIVE.img OUT.img NAME...
-//! gtatool img create   OUT.img FILE|FOLDER... --target pc|mobile [--skinned keep|native] [--force]
+//! GTASAtool detect  FILE                      what kind of file it is, and whether it passes checks
+//! GTASAtool img list     ARCHIVE.img
+//! GTASAtool img validate ARCHIVE.img
+//! GTASAtool img rebuild  ARCHIVE.img OUT.img [--force]   rewrites the archive; refuses if unlisted data would be lost
+//! GTASAtool img extract  ARCHIVE.img OUTDIR [NAME...]
+//! GTASAtool img replace  ARCHIVE.img OUT.img FILE... [--allow-structure-change] [--force] [--target pc|mobile] [--skinned keep|native]
+//! GTASAtool img add      ARCHIVE.img OUT.img FILE... [--target pc|mobile] [--skinned keep|native]
+//! GTASAtool img remove   ARCHIVE.img OUT.img NAME...
+//! GTASAtool img create   OUT.img FILE|FOLDER... --target pc|mobile [--skinned keep|native] [--force]
 //!                                            new archive; DFFs are converted to the target platform when needed
-//! gtatool img info     ARCHIVE.img          which game version the archive is made for
-//! gtatool rw check     FILE.dff|FILE.txd     RenderWare chunk-tree check
-//! gtatool rw info      FILE.dff              mobile native geometry: attributes, vertex buffer, position range
-//! gtatool dff convert  IN.dff OUT.dff pc|mobile   mobile (WDGL) DFF -> PC DFF, or PC DFF -> mobile
-//! gtatool txd export   SOURCE.img|SOURCE.txd OUTDIR [TXD...]   PNG per texture (OUTDIR/<txd>/<texture>.png)
-//! gtatool dff rename   IN.dff OUT.dff OLD=NEW...   changes the texture names the model asks for
-//! gtatool dff batch    SOURCE OUTDIR --target pc|mobile [--skinned keep|native] [NAME...]
+//! GTASAtool img info     ARCHIVE.img          which game version the archive is made for
+//! GTASAtool rw check     FILE.dff|FILE.txd     RenderWare chunk-tree check
+//! GTASAtool rw info      FILE.dff              mobile native geometry: attributes, vertex buffer, position range
+//! GTASAtool dff convert  IN.dff OUT.dff pc|mobile   mobile (WDGL) DFF -> PC DFF, or PC DFF -> mobile
+//! GTASAtool txd export   SOURCE.img|SOURCE.txd OUTDIR [TXD...]   PNG per texture (OUTDIR/<txd>/<texture>.png)
+//! GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...   changes the texture names the model asks for
+//! GTASAtool dff batch    SOURCE OUTDIR --target pc|mobile [--skinned keep|native] [NAME...]
 //!                                            every DFF in an IMG (or a folder of .dff) converted into OUTDIR
-//! gtatool dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]   the TXD the IDE gives the model and its textures
-//! gtatool texdb compare  DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv   how each TXD texture relates to the db
-//! gtatool texdb list     DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]
-//! gtatool texdb validate DATABASE.txt         dat/toc/txt consistency check
-//! gtatool texdb export   DATABASE.txt OUTDIR [NAME...] [--platform dxt|etc|pvr|360|ps3]
-//! gtatool texdb replace  DATABASE.txt OUTDIR FILE|FOLDER... [--same-size] [--recursive] [--strip-suffix]
-//! gtatool texdb add      DATABASE.txt OUTDIR FILE|FOLDER...  new texture named after the image file
-//! gtatool texdb delete   DATABASE.txt OUTDIR NAME...          refused while an affiliate uses one
-//! gtatool texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
-//! gtatool game import  GAMEDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--uv2-in-weights]
+//! GTASAtool dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]   the TXD the IDE gives the model and its textures
+//! GTASAtool texdb compare  DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv   how each TXD texture relates to the db
+//! GTASAtool texdb list     DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]
+//! GTASAtool texdb validate DATABASE.txt         dat/toc/txt consistency check
+//! GTASAtool texdb export   DATABASE.txt OUTDIR [NAME...] [--platform dxt|etc|pvr|360|ps3]
+//! GTASAtool texdb replace  DATABASE.txt OUTDIR FILE|FOLDER... [--same-size] [--recursive] [--strip-suffix]
+//! GTASAtool texdb add      DATABASE.txt OUTDIR FILE|FOLDER...  new texture named after the image file
+//! GTASAtool texdb delete   DATABASE.txt OUTDIR NAME...          refused while an affiliate uses one
+//! GTASAtool texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
+//! GTASAtool game import  GAMEDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--uv2-in-weights]
 //!                                            PC/PS2 files and TXDs into a PS3 USRDIR (.bak kept)
-//! gtatool dat info    FILE.dat               data lines, columns and sections of a text .dat
-//! gtatool dat export  FILE.dat OUT.csv       one CSV row per data line
-//! gtatool dat import  FILE.dat IN.csv OUT.dat  applies the edited CSV
+//! GTASAtool dat info    FILE.dat               data lines, columns and sections of a text .dat
+//! GTASAtool dat export  FILE.dat OUT.csv       one CSV row per data line
+//! GTASAtool dat import  FILE.dat IN.csv OUT.dat  applies the edited CSV
 //! ```
 //!
 //! Writes never change the input; outputs go to a new file (texdb: a new database in OUTDIR).
@@ -84,7 +84,7 @@ pub struct Options {
 }
 
 const USAGE: &str = "\
-usage: gtatool <command> ...   (details in README.md)
+usage: GTASAtool <command> ...   (details in README.md)
   detect FILE                                   what kind of file it is, and whether it passes checks
   img info     ARCHIVE.img                      which game version the archive is made for
   img list     ARCHIVE.img

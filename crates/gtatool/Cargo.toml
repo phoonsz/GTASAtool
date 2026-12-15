@@ -5,3 +5,7 @@ edition.workspace = true
 
 [dependencies]
 gtacore = { path = "../gtacore" }
+
+[[bin]]
+name = "GTASAtool"
+path = "src/main.rs"

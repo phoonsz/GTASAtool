@@ -1,4 +1,4 @@
-# CLAUDE.md — context for continuing work on GtaTools
+# CLAUDE.md — context for continuing work on GTASAtool
 
 All-in-one Rust toolset for GTA San Andreas files, mobile first (also PC): IMG archives, DFF models, TXD textures,
 COL collision and the mobile texture database (`.txt/.dat/.toc`). The owner speaks Portuguese/English; reply in the
@@ -86,7 +86,7 @@ Large modules are folders (`mod.rs` + parts); a part reaches its siblings throug
 - `gtacore::identify`: origin of a file or .img (PS2 / PC / Mobile-PS3); IFP and IPL contents. GUI filters by origin.
 - `gtacore::texture::txd_edit`: replace/add/rename/remove textures of PC TXDs; PS2 TXDs: replace/rename/remove (no add).
 - `gtacore::model::ps2` converts PS2 DFF to PC; `model::colconv` rewrites the PS2 vehicle collision plugin (headerless COL1) as COL3 - without it the PS3 game crashes after loading (DECISIONS 81).
-- `gtacore::import::ps3` (GUI: Tools > Import PC/PS2 files into a PS3 game; CLI `gtatool game import USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl]`): DFF/COL/IFP/DAT into IMG entries, TXD textures into texdb. A texture whose picture differs a lot from the game's under the same name is kept as the game has it (name clashes, DECISIONS 84). IPL is off by default; `import::ipl` can translate PS2 binary IPL ids by model name (ids differ between PS2 and PS3) but the PS2 map has fewer placements than the PC/PS3 one.
+- `gtacore::import::ps3` (GUI: Tools > Import PC/PS2 files into a PS3 game; CLI `GTASAtool game import USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl]`): DFF/COL/IFP/DAT into IMG entries, TXD textures into texdb. A texture whose picture differs a lot from the game's under the same name is kept as the game has it (name clashes, DECISIONS 84). IPL is off by default; `import::ipl` can translate PS2 binary IPL ids by model name (ids differ between PS2 and PS3) but the PS2 map has fewer placements than the PC/PS3 one.
 - Known open problem: after importing the PS2 gta3/gta_int/cutscene the game opens but looks wrong in play (DECISIONS 82). The converted stretch matches the PC model part by part, so look at textures, materials in the game's shader and streaming next. Restore from the .bak files the tool keeps (texdb\*.img.bak and texdb\<db>\*.bak) or from the owner's backup folder.
 
 ## Owner's standing rules
@@ -97,7 +97,7 @@ Large modules are folders (`mod.rs` + parts); a part reaches its siblings throug
 
 ## Open work
 
-- `gtatool rw check` on a single extracted vehicle DFF still reports the explained header overrun as a PROBLEM;
+- `GTASAtool rw check` on a single extracted vehicle DFF still reports the explained header overrun as a PROBLEM;
   only `img validate` and the GUI apply ExplainClumpOverrun. Make rw check consistent.
 - Textures in the 3D viewer: PC DFF done (IDE -> TXD, see DECISIONS 34); mobile texdb `.txt` still open.
 - Hardware (D3D11) renderer — deferred by the owner.

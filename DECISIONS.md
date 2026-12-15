@@ -738,3 +738,8 @@ every DFF of every IMG (PC, PS2, PS3, Android) converted to PC, mobile and PS2 a
   block in the ETC data), not in decoding.
 - The licence notices of MobileTexDBEditor (rod1onov98, MIT), from which the project started, and of the PowerVR
   reference decoder are in the files that descend from them.
+
+## 98. The program is called GTASAtool (owner's request, 2026-12-14)
+
+First public release, version 1.0.0. The programs are GTASAtool.exe and GTASAtoolGui.exe; folders and crates keep the names
+gtacore, gtatool and gtatool-gui. Older entries say GtaTools / gtatool.

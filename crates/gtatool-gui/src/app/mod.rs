@@ -541,7 +541,7 @@ impl App {
     }
 
     pub fn window_title(&self) -> String {
-        let mut title = String::from("gtatool");
+        let mut title = String::from("GTASAtool");
         if self.has_document() {
             title += &format!(" - {}{}", self.document_name(), if self.dirty { " *" } else { "" });
         }

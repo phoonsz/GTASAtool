@@ -1,4 +1,4 @@
-//! Operations shared by gtatool and the GUI. They return their findings as data instead of printing.
+//! Operations shared by GTASAtool and the GUI. They return their findings as data instead of printing.
 use crate::archive::img;
 use crate::model::{convert, mesh, rw};
 use crate::texture::db;
@@ -84,7 +84,7 @@ fn explain(data: &[u8]) -> (Check, String) {
     }
 }
 
-/// Same decision as `gtatool img validate`, per entry, with the reason when there is one.
+/// Same decision as `GTASAtool img validate`, per entry, with the reason when there is one.
 pub fn check_entry(name: &str, data: &[u8]) -> (Check, String) {
     if !is_rw_name(name) {
         return (Check::Ok, String::new());
@@ -102,7 +102,7 @@ pub fn check_entry(name: &str, data: &[u8]) -> (Check, String) {
     (Check::Ok, String::new())
 }
 
-/// `gtatool img validate`, as data.
+/// `GTASAtool img validate`, as data.
 pub fn validate_archive(blob: &[u8]) -> Report {
     let mut r = Report::default();
     let a = match img::Archive::parse(blob) {
@@ -150,7 +150,7 @@ pub fn validate_archive(blob: &[u8]) -> Report {
     r
 }
 
-/// `gtatool rw check`, as data.
+/// `GTASAtool rw check`, as data.
 pub fn check_render_ware(data: &[u8]) -> Report {
     let mut r = Report::default();
     let mut w = rw::check(data);
@@ -187,7 +187,7 @@ fn is_night_short(data: &[u8]) -> bool {
 
 pub use crate::identify::file_origin;
 
-/// What `gtatool img replace|add` checks before a file goes into an archive. Empty = fine. `existing` is the index of
+/// What `GTASAtool img replace|add` checks before a file goes into an archive. Empty = fine. `existing` is the index of
 /// the entry that gets replaced.
 pub fn check_for_archive(name: &str, data: &[u8], allow_structure_change: bool, archive: &img::Archive, existing: Option<usize>) -> Vec<String> {
     let mut problems = Vec::new();
@@ -229,7 +229,7 @@ pub fn check_for_archive(name: &str, data: &[u8], allow_structure_change: bool, 
     problems
 }
 
-/// Lines describing a mobile (WDGL) DFF, like `gtatool rw info`. Empty when the file has no WDGL geometry.
+/// Lines describing a mobile (WDGL) DFF, like `GTASAtool rw info`. Empty when the file has no WDGL geometry.
 pub fn describe_wdgl(dff: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     for g in rw::read_wdgl_geometries(dff) {

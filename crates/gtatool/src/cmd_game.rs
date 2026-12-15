@@ -1,4 +1,4 @@
-//! `gtatool game`: an unpacked PS3 USRDIR (the .obb/.zip archives and MINFO.BIN are not handled, DECISIONS 91).
+//! `GTASAtool game`: an unpacked PS3 USRDIR (the .obb/.zip archives and MINFO.BIN are not handled, DECISIONS 91).
 use gtacore::Result;
 use std::path::Path;
 

@@ -39,7 +39,7 @@ The PS2 folder also has `MODELS/GTA3_1.IMG` with the same counts per type as GTA
 
 By its DFFs and TXDs: any PS2 data means PS2, mobile native models mean mobile / PS3, Direct3D TXDs mean PC;
 conflicting signs are reported as mixed. PC format models without textures (PS3 player.img) and archives with only
-COL, IFP or IPL are reported as "cannot tell". `gtatool img info ARCHIVE.img` prints the evidence.
+COL, IFP or IPL are reported as "cannot tell". `GTASAtool img info ARCHIVE.img` prints the evidence.
 
 ## Open questions
 

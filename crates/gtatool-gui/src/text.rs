@@ -62,7 +62,7 @@ gui_texts! {
     ViewCpu: "drawn by the software renderer", "рисуется программно";
     ModelUnavailable: "Cannot show this model", "Не удалось показать модель";
     About: "About", "О программе";
-    AboutText: "gtatool GUI\nIMG archives, RenderWare DFF/TXD files and mobile texture databases for GTA SA / SA-MP.\nSave never changes a file without keeping a .bak of the original; Save As writes a new file.", "gtatool GUI\nIMG-архивы, файлы RenderWare DFF/TXD и мобильные базы текстур GTA SA / SA-MP.\nСохранить не меняет файл без резервной копии .bak с оригиналом; «Сохранить как» пишет новый файл.";
+    AboutText: "GTASAtool GUI\nIMG archives, RenderWare DFF/TXD files and mobile texture databases for GTA SA / SA-MP.\nSave never changes a file without keeping a .bak of the original; Save As writes a new file.", "GTASAtool GUI\nIMG-архивы, файлы RenderWare DFF/TXD и мобильные базы текстур GTA SA / SA-MP.\nСохранить не меняет файл без резервной копии .bak с оригиналом; «Сохранить как» пишет новый файл.";
     ActualSize: "100%", "100%";
     AddDialog: "Add files to the archive", "Добавить файлы в архив";
     AddFiles: "Add files...", "Добавить файлы...";
@@ -307,7 +307,7 @@ gui_texts! {
     UnlistedWord: "Unlisted sectors", "Неописанные сектора";
     UnsavedText: "There are unsaved edits. Discard them?", "Есть несохранённые изменения. Отбросить их?";
     UnsavedTitle: "Unsaved changes", "Несохранённые изменения";
-    UnsupportedFile: "Not a file gtatool can open (.img, .txd, .dff, .txt)", "Этот тип файла не поддерживается (.img, .txd, .dff, .txt)";
+    UnsupportedFile: "Not a file GTASAtool can open (.img, .txd, .dff, .txt)", "Этот тип файла не поддерживается (.img, .txd, .dff, .txt)";
     UsedByAffiliates: "Used by", "Используется в";
     UsesImageOf: "Uses image of", "Использует изображение";
     Validate: "Validate", "Проверить";

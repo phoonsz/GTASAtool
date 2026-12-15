@@ -1,4 +1,4 @@
-//! Core library of GtaTools (formats and shared operations, no UI). Port of core/ (C++).
+//! Core library of GTASAtool (formats and shared operations, no UI). Port of core/ (C++).
 pub mod archive;
 pub mod data;
 pub mod identify;

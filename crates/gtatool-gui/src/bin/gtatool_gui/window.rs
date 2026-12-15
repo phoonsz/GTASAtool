@@ -38,7 +38,7 @@ thread_local! {
 
 pub fn fatal(message: &str) {
     // Safety: plain message box with valid strings.
-    unsafe { MessageBoxW(None, &HSTRING::from(message), w!("gtatool"), MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(message), w!("GTASAtool"), MB_ICONERROR) };
 }
 
 struct WinPlatform {
@@ -211,7 +211,7 @@ pub fn run() -> Result<()> {
     unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let instance = GetModuleHandleW(None)?;
-        let class_name = w!("GtaTool.ImGui");
+        let class_name = w!("GTASAtool.ImGui");
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_CLASSDC,
@@ -226,7 +226,7 @@ pub fn run() -> Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w!("gtatool"),
+            w!("GTASAtool"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -257,7 +257,7 @@ pub fn run() -> Result<()> {
         let mut app = App::new(Box::new(platform));
         app.load_settings();
 
-        // GtaToolGui FILE: open a file given on the command line.
+        // GTASAtoolGui FILE: open a file given on the command line.
         if let Some(file) = std::env::args_os().nth(1).map(PathBuf::from).filter(|f| f.exists()) {
             app.open(file);
         }

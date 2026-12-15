@@ -1,10 +1,10 @@
-# TODO: tools missing from gtatool
+# TODO: tools missing from GTASAtool
 
 Anything I (Claude) miss while working goes here, with the date and what it was needed for. Remove an item when it is done.
 
-- [ ] `gtatool txd list FILE.txd|IMG [NAME...]`: names, sizes, format, mip count of every texture, without writing PNGs.
+- [ ] `GTASAtool txd list FILE.txd|IMG [NAME...]`: names, sizes, format, mip count of every texture, without writing PNGs.
       (2026-12-06: had to run `txd export` to see what is inside FRONTEN1/2/3.TXD.)
-- [ ] `gtatool gxt list|dump|export FILE.gxt` (and import): tables, keys, text; PS2 8-bit and PS3 16-bit versions.
+- [ ] `GTASAtool gxt list|dump|export FILE.gxt` (and import): tables, keys, text; PS2 8-bit and PS3 16-bit versions.
       (2026-12-06: checking which FE* menu keys a PS3 american.gxt holds needed hand-written Python.)
 - [ ] EBOOT helpers as commands or scripts kept in the project: calls into an address range, users of a descriptor via the
       TOC (now private helper scripts, callsin.py and tocrefs.py).
