@@ -31,6 +31,8 @@
 //! GTASAtool texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
 //! GTASAtool game import  GAMEDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--uv2-in-weights]
 //!                                            PC/PS2 files and TXDs into a PS3 USRDIR (.bak kept)
+//! GTASAtool game minfo   USRDIR [--dry-run] [--always]
+//!                                      mods/models/MINFO.BIN for the game files plus the mods folder
 //! GTASAtool dat info    FILE.dat               data lines, columns and sections of a text .dat
 //! GTASAtool dat export  FILE.dat OUT.csv       one CSV row per data line
 //! GTASAtool dat import  FILE.dat IN.csv OUT.dat  applies the edited CSV
@@ -64,6 +66,7 @@ pub struct Options {
     pub force: bool,
     pub allow_structure: bool,
     pub dry_run: bool,
+    pub always: bool,
     pub allow_resize: bool,
     /// game import: translate and import the IPL files too.
     pub with_ipl: bool,
@@ -111,6 +114,7 @@ usage: GTASAtool <command> ...   (details in README.md)
   texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
   texdb compare    DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv
   game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--uv2-in-weights]
+  game minfo   USRDIR [--dry-run] [--always]    mods/models/MINFO.BIN for the game plus its mods folder
   dat info     FILE.dat
   dat export   FILE.dat OUT.csv
   dat import   FILE.dat IN.csv OUT.dat
@@ -186,6 +190,7 @@ fn run(args: Vec<String>) -> Result<u8> {
             "--force" => o.force = true,
             "--allow-structure-change" => o.allow_structure = true,
             "--dry-run" => o.dry_run = true,
+            "--always" => o.always = true,
             "--allow-resize" => o.allow_resize = true,
             "--with-ipl" => o.with_ipl = true,
             "--same-size" => o.same_size = true,
@@ -213,6 +218,7 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
         ("img", "create") if n >= 3 => return cmd_img::create(p(1), &rest[2..], o),
         ("img", "remove") if n >= 4 => return cmd_img::remove(p(1), p(2), &rest[3..]),
         ("game", "import") if n >= 3 => return cmd_game::import(p(1), &rest[2..], o.dry_run, o.allow_resize, o.with_ipl, o.target.prepare.uv2_in_weights),
+        ("game", "minfo") if n == 2 => return cmd_game::minfo(p(1), o.dry_run, o.always),
         ("dat", "info") if n == 2 => return cmd_dat::info(p(1)),
         ("dat", "export") if n == 3 => return cmd_dat::export(p(1), p(2)),
         ("dat", "import") if n == 4 => return cmd_dat::import(p(1), p(2), p(3)),

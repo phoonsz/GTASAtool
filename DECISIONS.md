@@ -743,3 +743,22 @@ every DFF of every IMG (PC, PS2, PS3, Android) converted to PC, mobile and PS2 a
 
 First public release, version 1.0.0. The programs are GTASAtool.exe and GTASAtoolGui.exe; folders and crates keep the names
 gtacore, gtatool and gtatool-gui. Older entries say GtaTools / gtatool.
+
+## 99. MINFO.BIN back, for the mods folder (owner's request, 2026-12-15)
+
+- Reverses the MINFO part of 91. `GTASAtool game minfo USRDIR [--dry-run]` (`gtacore::data::minfo`) builds
+  models/MINFO.BIN (format in 64) from the files the game loads with the mods patch: `USRDIR/mods/<name>` first, then
+  the game's .obb/.zip archives in USRDIR. Archives are read only, and only stored entries (every entry of the PS3
+  archives is stored); there is still no obb writer. Without archives the loose USRDIR is read.
+- Result goes to `mods/models/MINFO.BIN` (an older one kept as .bak). When the game's own MINFO.BIN already fits and
+  mods has none, nothing is written (one file fewer for the game to load).
+- Checked 2026-12-15: from the BLUS31584 archives alone the build equals the game's MINFO.BIN byte for byte; the
+  ps3testesrpcs3 mods folder (gta3.img, gta_int.img, IDEs) needs none.
+- A mods file whose name case differs from the archive's is reported (the game does not load it, see the
+  mods-original-case rule); exit code 1.
+
+
+## 100. `game minfo --always` (owner's request, 2026-12-15)
+- The owner wants mods/models/MINFO.BIN present after every SA_Patcher build, also when the game's own list fits
+  (the MINFO patch is "required" and should leave its file). `--always` writes it then (bytes = the built list, equal
+  to the game's own in that case). Default behaviour unchanged. Test: tests/minfo.rs (dry run writes nothing).

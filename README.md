@@ -32,6 +32,7 @@ GTASAtool dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]   the TXD the
 GTASAtool dat info     FILE.dat                                text .dat: data lines and sections
 GTASAtool dat export   FILE.dat OUT.csv                        one csv row per data line
 GTASAtool game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl]   PC/PS2 files into a PS3 game
+GTASAtool game minfo   USRDIR [--dry-run]   mods/models/MINFO.BIN for the game plus its mods folder
 GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...               change the texture names a model asks for
 GTASAtool dat import   FILE.dat IN.csv OUT.dat                 apply the edited csv (empty line number adds a row, -N deletes)
 GTASAtool texdb compare  DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv   TXD textures against the database
@@ -258,7 +259,7 @@ converted files are checked by reading them back, not in every game on every con
 
 ## Importing PC or PS2 files into a PS3 game
 
-GUI: Tools > Import PC/PS2 files into a PS3 game... CLI: `GTASAtool game import USRDIR SOURCE.img|FOLDER... [--dry-run] [--allow-resize] [--with-ipl]`. Models, collision, animations and data go into the game's IMG entries of the same name (PS2 models are converted); textures go into the texture databases. A texture whose size differs is skipped unless `--allow-resize` (GUI: a tick box in the preview of the import); a texture from a PS2 dictionary whose picture differs a lot from the game's under the same name is kept as the game has it (DECISIONS 84). Textures from PC or edited dictionaries always go in, so retextures work (DECISIONS 89). models/MINFO.BIN is only made anew with `--minfo` (GUI: the Settings option). IPL map files are not imported unless `--with-ipl` (the PS3 map is the PC one). Nothing is written with `--dry-run`; ps3-import-report.csv lists every file. First originals are kept as .bak.
+GUI: Tools > Import PC/PS2 files into a PS3 game... CLI: `GTASAtool game import USRDIR SOURCE.img|FOLDER... [--dry-run] [--allow-resize] [--with-ipl]`. Models, collision, animations and data go into the game's IMG entries of the same name (PS2 models are converted); textures go into the texture databases. A texture whose size differs is skipped unless `--allow-resize` (GUI: a tick box in the preview of the import); a texture from a PS2 dictionary whose picture differs a lot from the game's under the same name is kept as the game has it (DECISIONS 84). Textures from PC or edited dictionaries always go in, so retextures work (DECISIONS 89). models/MINFO.BIN is not touched by the import: run `GTASAtool game minfo USRDIR` afterwards (it reads the .obb archives and the mods folder, and writes mods/models/MINFO.BIN only when the game's own one no longer fits). IPL map files are not imported unless `--with-ipl` (the PS3 map is the PC one). Nothing is written with `--dry-run`; ps3-import-report.csv lists every file. First originals are kept as .bak.
 
 # tested
 
