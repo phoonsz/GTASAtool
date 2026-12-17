@@ -189,7 +189,10 @@ pub(super) fn pc_geometry(input: In, geo: &Geometry, number: usize, list: &mut V
 
 pub(super) fn to_pc(src: &[u8], res: &mut Result) -> CoreResult<()> {
     let input = In { d: src };
-    let end = src.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    // Past the last non-zero byte up to the declared clump size: the data may end in zero bytes (a collision plugin's
+    // last words, DECISIONS 120). A declared size that is too small (night colours, DECISIONS 31) loses to the data.
+    let used = src.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let end = if src.len() >= 12 && input.u32(0)? == rw::CLUMP && 12 + input.size(4)? <= src.len() { used.max(12 + input.size(4)?) } else { used };
     if end < 12 || input.u32(0)? != rw::CLUMP {
         return Err("not a DFF (no clump at byte 0)".into());
     }

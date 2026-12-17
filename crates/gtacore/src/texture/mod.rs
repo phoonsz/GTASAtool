@@ -5,6 +5,8 @@ pub mod imageio;
 pub mod lookup;
 mod ps2;
 mod pvrtc2;
+mod pvrtc_enc;
+pub use pvrtc_enc::{encode_pvrtc_chain, encode_pvrtc_level};
 pub mod text;
 pub mod txd;
 pub mod txd_edit;

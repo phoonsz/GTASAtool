@@ -251,7 +251,7 @@ pub fn decode_etc1(data: &[u8], w: u32, h: u32) -> Result<ImageRGBA> {
 }
 
 // ---- PVRTC 4bpp: 64-bit blocks in Morton order, bilinear colour interpolation between block centres ----
-fn morton_index(x: u32, y: u32, nbx: u32, nby: u32) -> usize {
+pub(super) fn morton_index(x: u32, y: u32, nbx: u32, nby: u32) -> usize {
     let m = nbx.min(nby);
     let major = if nbx > nby { x / m } else if nby > nbx { y / m } else { 0 };
     let mut low = 0u64;
@@ -262,81 +262,59 @@ fn morton_index(x: u32, y: u32, nbx: u32, nby: u32) -> usize {
     (u64::from(major) * u64::from(m) * u64::from(m) + low) as usize
 }
 
-// Colour A (low 16 bits) is RGB554 when opaque and ARGB3443 when translucent; colour B (high 16 bits) is RGB555 and
-// ARGB3444. Source: Imagination PVRTDecompress.cpp (getColourA / getColourB), MIT License, Copyright (c)
-// Imagination Technologies Ltd.: the full notice is at the top of pvrtc2.rs.
-fn pvrtc_colour(c: u16, is_b: bool) -> [i32; 4] {
-    let c = i32::from(c);
-    if c & 0x8000 != 0 {
-        let (r, g) = ((c >> 10) & 31, (c >> 5) & 31);
-        let (r8, g8) = ((r << 3) | (r >> 2), (g << 3) | (g >> 2));
-        if is_b {
-            let b = c & 31;
-            return [r8, g8, (b << 3) | (b >> 2), 255];
-        }
-        return [r8, g8, ((c >> 1) & 15) * 17, 255];
-    }
-    let (a, r, g) = ((c >> 12) & 7, (c >> 8) & 15, (c >> 4) & 15);
-    let alpha = (a * 255 + 3) / 7;
-    if is_b {
-        return [r * 17, g * 17, (c & 15) * 17, alpha];
-    }
-    let b = (c >> 1) & 7;
-    [r * 17, g * 17, (b << 5) | (b << 2) | (b >> 1), alpha]
-}
-
+// The 4bpp decoder follows the reference arithmetic of Imagination's PVRTDecompress.cpp (the same as the 2bpp one in
+// pvrtc2.rs, DECISIONS 111): the endpoint colours of the four blocks around a pixel are kept at 5 bits (alpha 4 bits)
+// and mixed with weights that add up to 16; the sum is then scaled to 8 bits with (x >> 1) + (x >> 6) for colour and
+// x + (x >> 4) for alpha, and the modulation mixes A and B with weights 0, 3, 5, 8 (of 8). With the mode bit set the
+// weights are 0, 4, 4, 8 and code 2 is a fully transparent texel.
 fn decode_pvrtc4(data: &[u8], w: u32, h: u32) -> Result<ImageRGBA> {
     const TRUNCATED: &str = "PVRTC payload is truncated";
     if data.len() < encoded_mip_size(ENC_PVRTC4_RGBA, w, h) {
         return Err(TRUNCATED.into());
     }
-    const BW: u32 = 4;
-    const BH: u32 = 4;
-    let (nbx, nby) = (w.max(8) / BW, h.max(8) / BH);
+    const BW: i64 = 4;
+    let (nbx, nby) = (w.max(8) / 4, h.max(8) / 4);
     let count = nbx as usize * nby as usize;
     let mut colours = vec![[[0i32; 4]; 2]; count];
     let mut modulation = vec![0u32; count];
-    let mut transparent_mode = vec![false; count];
+    let mut mode = vec![false; count];
     for by in 0..nby {
         for bx in 0..nbx {
             let at = morton_index(bx, by, nbx, nby) * 8;
             let b = data.get(at..at + 8).ok_or(TRUNCATED)?;
             let (m, col) = (crate::rd32(b, 0), crate::rd32(b, 4));
             let k = by as usize * nbx as usize + bx as usize;
-            colours[k] = [pvrtc_colour(col as u16, false), pvrtc_colour((col >> 16) as u16, true)];
+            colours[k] = [super::pvrtc2::colour_a(col), super::pvrtc2::colour_b(col)];
             modulation[k] = m;
-            transparent_mode[k] = col & 1 != 0; // bit 0 of colour A: modulation table in use
+            mode[k] = col & 1 != 0; // bit 0 of colour A: the punch-through modulation table
         }
     }
     let wrap = |v: i64, n: u32| v.rem_euclid(i64::from(n)) as usize;
     let mut out = ImageRGBA::new(w, h);
     for y in 0..h {
         for x in 0..w {
-            // Colours A and B are sampled at block centres; find the four surrounding centres and their weights.
-            let xa = i64::from(x) - i64::from(BW / 2);
-            let ya = i64::from(y) - i64::from(BH / 2);
-            let x0 = xa.div_euclid(i64::from(BW));
-            let y0 = ya.div_euclid(i64::from(BH));
-            let fx = (xa - x0 * i64::from(BW)) as i32;
-            let fy = (ya - y0 * i64::from(BH)) as i32;
+            // Colours A and B belong to block centres; the four centres around the pixel and their weights.
+            let (xa, ya) = (i64::from(x) - BW / 2, i64::from(y) - BW / 2);
+            let (x0, y0) = (xa.div_euclid(BW), ya.div_euclid(BW));
+            let (fx, fy) = ((xa - x0 * BW) as i32, (ya - y0 * BW) as i32);
             let at = |bx: i64, by: i64| wrap(by, nby) * nbx as usize + wrap(bx, nbx);
-            let (i00, i10, i01, i11) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
-            let own = (y / BH) as usize * nbx as usize + (x / BW) as usize;
-            let (lx, ly) = (x % BW, y % BH);
-            let mut ab = [[0i32; 4]; 2];
-            for k in 0..2 {
-                for c in 0..4 {
-                    let top = colours[i00][k][c] * (BW as i32 - fx) + colours[i10][k][c] * fx;
-                    let bot = colours[i01][k][c] * (BW as i32 - fx) + colours[i11][k][c] * fx;
-                    ab[k][c] = (top * (BH as i32 - fy) + bot * fy) / (BW * BH) as i32;
-                }
-            }
-            // Normal table {0,3,5,8}. Transparent table {0,4,4,8}: its code 2 is the punch-through texel.
+            let idx = [at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1)];
+            let wt = [(4 - fx) * (4 - fy), fx * (4 - fy), (4 - fx) * fy, fx * fy];
+            let own = (y / 4) as usize * nbx as usize + (x / 4) as usize;
+            let (lx, ly) = (x % 4, y % 4);
             let code = ((modulation[own] >> (2 * (ly * 4 + lx))) & 3) as usize;
-            let w_b = if transparent_mode[own] { [0, 4, 4, 8][code] } else { [0, 3, 5, 8][code] };
-            let punch_through = transparent_mode[own] && code == 2;
-            let mix = |ch: usize| ((ab[0][ch] * (8 - w_b) + ab[1][ch] * w_b) / 8).clamp(0, 255) as u8;
-            put(&mut out, x, y, [mix(0), mix(1), mix(2), if punch_through { 0 } else { mix(3) }]);
+            let weight = if mode[own] { [0, 4, 4, 8][code] } else { [0, 3, 5, 8][code] };
+            let mut px = [0u8; 4];
+            for c in 0..4 {
+                let sum = |k: usize| (0..4).map(|i| colours[idx[i]][k][c] * wt[i]).sum::<i32>();
+                let scale = |s: i32| if c < 3 { (s >> 1) + (s >> 6) } else { s + (s >> 4) };
+                let (a, b) = (scale(sum(0)), scale(sum(1)));
+                px[c] = ((a * (8 - weight) + b * weight) / 8).clamp(0, 255) as u8;
+            }
+            if mode[own] && code == 2 {
+                px[3] = 0;
+            }
+            put(&mut out, x, y, px);
         }
     }
     Ok(out)
@@ -398,6 +376,76 @@ fn pack565(c: Color) -> u16 {
     (q(c[0], 31) << 11) | (q(c[1], 63) << 5) | q(c[2], 31)
 }
 
+// Palette of a 4-colour block as the decoder builds it, and the best index per pixel with its total error.
+fn dxt_palette(c0: u16, c1: u16) -> [Color; 4] {
+    let (p0, p1) = (rgb565(c0), rgb565(c1));
+    let [p2, p3] = thirds(p0, p1);
+    [p0, p1, p2, p3]
+}
+
+fn dxt_assign(px: &[Color; 16], pal: &[Color; 4]) -> (u32, i64) {
+    let (mut bits, mut total) = (0u32, 0i64);
+    for (n, p) in px.iter().enumerate() {
+        let error = |q: &Color| (0..3).map(|i| (i64::from(p[i]) - i64::from(q[i])).pow(2)).sum::<i64>();
+        let (best, e) = (0..4).map(|k| (k, error(&pal[k]))).min_by_key(|&(_, e)| e).unwrap_or((0, 0));
+        bits |= (best as u32) << (2 * n);
+        total += e;
+    }
+    (bits, total)
+}
+
+// Endpoints that keep c0 > c1 (the decoders expect 4-colour mode), with the two values never equal.
+fn dxt_order(mut c0: u16, mut c1: u16) -> (u16, u16) {
+    if c0 == c1 {
+        if c0 > 0 {
+            c1 = c0 - 1;
+        } else {
+            c0 = c1 + 1;
+        }
+    }
+    if c0 < c1 {
+        std::mem::swap(&mut c0, &mut c1);
+    }
+    (c0, c1)
+}
+
+// Least-squares endpoints for fixed indices: every pixel is (1 - t) * c0 + t * c1 with t = 0, 1, 1/3, 2/3 for
+// index 0, 1, 2, 3 (DECISIONS 111).
+fn dxt_refit(px: &[Color; 16], bits: u32) -> Option<([f32; 3], [f32; 3])> {
+    const T: [f32; 4] = [0.0, 1.0, 1.0 / 3.0, 2.0 / 3.0];
+    let (mut saa, mut sab, mut sbb) = (0f32, 0f32, 0f32);
+    let (mut ra, mut rb) = ([0f32; 3], [0f32; 3]);
+    for (n, p) in px.iter().enumerate() {
+        let t = T[((bits >> (2 * n)) & 3) as usize];
+        let (a, b) = (1.0 - t, t);
+        saa += a * a;
+        sab += a * b;
+        sbb += b * b;
+        for c in 0..3 {
+            ra[c] += a * f32::from(p[c]);
+            rb[c] += b * f32::from(p[c]);
+        }
+    }
+    let det = saa * sbb - sab * sab;
+    if det.abs() < 1e-4 {
+        return None;
+    }
+    let (mut c0, mut c1) = ([0f32; 3], [0f32; 3]);
+    for c in 0..3 {
+        c0[c] = ((ra[c] * sbb - rb[c] * sab) / det).clamp(0.0, 255.0);
+        c1[c] = ((saa * rb[c] - sab * ra[c]) / det).clamp(0.0, 255.0);
+    }
+    Some((c0, c1))
+}
+
+fn pack565_f(c: [f32; 3]) -> u16 {
+    let q = |v: f32, max: f32| ((v * max / 255.0).round()).clamp(0.0, max) as u16;
+    (q(c[0], 31.0) << 11) | (q(c[1], 63.0) << 5) | q(c[2], 31.0)
+}
+
+// Two starting pairs (the extreme pixels by luminance, and the ends of the principal axis of the block), each
+// improved by repeating "pick the indices, refit the endpoints, round them to 565" a few times. The pair with the
+// smallest error wins.
 fn encode_colour_block(px: &[Color; 16]) -> (u16, u16, u32) {
     let lum = |c: Color| 2 * i32::from(c[0]) + 5 * i32::from(c[1]) + i32::from(c[2]);
     let (mut lo, mut hi) = (0, 0);
@@ -409,34 +457,83 @@ fn encode_colour_block(px: &[Color; 16]) -> (u16, u16, u32) {
             lo = i;
         }
     }
-    let (mut c0, mut c1) = (pack565(px[hi]), pack565(px[lo]));
-    if c0 == c1 {
-        if c0 > 0 {
-            c1 = c0 - 1;
-        } else {
-            c0 = c1 + 1;
+    let mut starts = vec![(pack565(px[hi]), pack565(px[lo]))];
+
+    let mut mean = [0f32; 3];
+    for p in px {
+        for c in 0..3 {
+            mean[c] += f32::from(p[c]) / 16.0;
         }
     }
-    if c0 < c1 {
-        std::mem::swap(&mut c0, &mut c1);
+    let mut cov = [[0f32; 3]; 3];
+    for p in px {
+        for i in 0..3 {
+            for j in 0..3 {
+                cov[i][j] += (f32::from(p[i]) - mean[i]) * (f32::from(p[j]) - mean[j]);
+            }
+        }
     }
-    // Same palette the decoder builds from the endpoints.
-    let (p0, p1) = (rgb565(c0), rgb565(c1));
-    let [p2, p3] = thirds(p0, p1);
-    let pal = [p0, p1, p2, p3];
-    let mut bits = 0u32;
-    for (n, p) in px.iter().enumerate() {
-        let error = |q: &Color| (0..3).map(|i| (i32::from(p[i]) - i32::from(q[i])).pow(2)).sum::<i32>();
-        let best = (0..4).min_by_key(|&k| error(&pal[k])).unwrap_or(0);
-        bits |= (best as u32) << (2 * n);
+    let mut axis = [0.57f32, 0.58, 0.57];
+    for _ in 0..8 {
+        let mut next = [0f32; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                next[i] += cov[i][j] * axis[j];
+            }
+        }
+        let len = next.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if len < 1e-3 {
+            break;
+        }
+        axis = [next[0] / len, next[1] / len, next[2] / len];
     }
+    let proj = |p: &Color| (0..3).map(|c| (f32::from(p[c]) - mean[c]) * axis[c]).sum::<f32>();
+    let (mut tmin, mut tmax) = (f32::MAX, f32::MIN);
+    for p in px {
+        tmin = tmin.min(proj(p));
+        tmax = tmax.max(proj(p));
+    }
+    let end = |t: f32| pack565_f([0, 1, 2].map(|c| mean[c] + axis[c] * t));
+    starts.push((end(tmax), end(tmin)));
+
+    let mut best: Option<(i64, u16, u16, u32)> = None;
+    for (s0, s1) in starts {
+        let (mut c0, mut c1) = dxt_order(s0, s1);
+        for _ in 0..4 {
+            let (bits, err) = dxt_assign(px, &dxt_palette(c0, c1));
+            if best.is_none_or(|b| err < b.0) {
+                best = Some((err, c0, c1, bits));
+            }
+            if err == 0 {
+                break;
+            }
+            let Some((f0, f1)) = dxt_refit(px, bits) else { break };
+            let (n0, n1) = dxt_order(pack565_f(f0), pack565_f(f1));
+            if (n0, n1) == (c0, c1) {
+                break;
+            }
+            (c0, c1) = (n0, n1);
+        }
+    }
+    let (_, c0, c1, bits) = best.unwrap_or((0, 1, 0, 0));
     (c0, c1, bits)
 }
 
-// Alpha block for DXT5: 2 endpoints + 16 3-bit indices (48 bits, little-endian).
+// Alpha block for DXT5: 2 endpoints + 16 3-bit indices (48 bits, little-endian). Two layouts are tried: a0 > a1 with
+// six steps between them, and a0 <= a1 with four steps plus exact 0 and 255 (better for cut-outs with a soft edge).
 fn encode_alpha_block(px: &[Color; 16]) -> (u8, u8, u64) {
-    let mut high = px.iter().map(|p| i32::from(p[3])).max().unwrap_or(0);
-    let mut low = px.iter().map(|p| i32::from(p[3])).min().unwrap_or(0);
+    let alphas: Vec<i32> = px.iter().map(|p| i32::from(p[3])).collect();
+    let fit = |a0: u8, a1: u8| -> (i64, u64) {
+        let pal = dxt5_alpha_palette(a0, a1);
+        let (mut total, mut bits) = (0i64, 0u64);
+        for (n, &a) in alphas.iter().enumerate() {
+            let (k, e) = (0..8).map(|k| (k, i64::from((a - i32::from(pal[k])).pow(2)))).min_by_key(|&(_, e)| e).unwrap_or((0, 0));
+            total += e;
+            bits |= (k as u64) << (3 * n);
+        }
+        (total, bits)
+    };
+    let (mut high, mut low) = (*alphas.iter().max().unwrap_or(&0), *alphas.iter().min().unwrap_or(&0));
     if high == low {
         if high < 255 {
             high += 1;
@@ -444,22 +541,20 @@ fn encode_alpha_block(px: &[Color; 16]) -> (u8, u8, u64) {
             low -= 1;
         }
     }
-    if high < low {
-        std::mem::swap(&mut high, &mut low);
+    let mut best = {
+        let (e, bits) = fit(high as u8, low as u8);
+        (e, high as u8, low as u8, bits)
+    };
+    // Second layout: the end values 0 and 255 are free, the endpoints cover the pixels between.
+    let inner: Vec<i32> = alphas.iter().copied().filter(|&a| a != 0 && a != 255).collect();
+    if let (Some(&lo), Some(&hi)) = (inner.iter().min(), inner.iter().max()) {
+        let (a0, a1) = (lo as u8, hi as u8);
+        let (e, bits) = fit(a0, a1);
+        if e < best.0 {
+            best = (e, a0, a1, bits);
+        }
     }
-    let (a0, a1) = (high as u8, low as u8);
-    let mut pal = [0i32; 8];
-    pal[0] = high;
-    pal[1] = low;
-    for i in 1..=6 {
-        pal[i as usize + 1] = ((7 - i) * high + i * low) / 7;
-    }
-    let mut bits = 0u64;
-    for (n, p) in px.iter().enumerate() {
-        let best = (0..8).min_by_key(|&k| (i32::from(p[3]) - pal[k]).abs()).unwrap_or(0);
-        bits |= (best as u64) << (3 * n);
-    }
-    (a0, a1, bits)
+    (best.1, best.2, best.3)
 }
 
 /// Encodes one image level. Partial blocks at the right and bottom edges repeat the last row/column.

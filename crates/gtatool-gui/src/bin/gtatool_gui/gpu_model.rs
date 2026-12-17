@@ -214,7 +214,7 @@ impl GpuModelRenderer {
         let mut vertices = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let mut batches = Vec::new();
-        let fallback = Material { texture: String::new(), colour: [255; 4] };
+        let fallback = Material::default();
         for (pi, part) in model.parts.iter().enumerate() {
             let base = vertices.len() as u32;
             vertices.extend(part.vertices.iter().map(|v| GpuVertex {

@@ -315,8 +315,8 @@ pub fn prepare_for_target(file_name: &str, data: &[u8], target: Target, options:
             if !pc.ok {
                 take(pc, "");
             } else {
-                match super::ps2_write::pc_to_ps2(&pc.data) {
-                    Ok(bytes) => take(Result { ok: true, data: bytes, warnings: pc.warnings, textures: pc.textures, ..Default::default() }, "converted to PS2"),
+                match super::ps2_write::pc_to_ps2_noted(&pc.data) {
+                    Ok((bytes, notes)) => take(Result { ok: true, data: bytes, warnings: pc.warnings.into_iter().chain(notes).collect(), textures: pc.textures, ..Default::default() }, "converted to PS2"),
                     Err(e) => take(Result { ok: false, error: e, ..Default::default() }, ""),
                 }
             }

@@ -101,7 +101,7 @@ impl Builder {
         let index = match self.part.materials.iter().position(|m| m.colour == colour) {
             Some(i) => i,
             None => {
-                self.part.materials.push(Material { texture: String::new(), colour });
+                self.part.materials.push(Material { texture: String::new(), colour, ..Default::default() });
                 self.part.materials.len() - 1
             }
         };

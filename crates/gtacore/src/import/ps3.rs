@@ -7,7 +7,7 @@ use crate::texture::db::{image_hash, TextureDatabase};
 use crate::texture::{txd, ImageRGBA};
 use crate::import::adapt;
 use crate::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 // (IMG, texture database its models use)
@@ -67,6 +67,7 @@ impl Plan {
             ("dropped model", "model(s) only the game has and its scripts do not use, left out"),
             ("added texture", "missing texture(s) added from the source"),
             ("missing texture", "texture(s) the models need and nobody has (see the report)"),
+            ("case variants", "texture name(s) models spell in more than one way; only one spelling is found (see the report)"),
             ("identical", "already identical"),
             ("new file", "file(s) not in the game, skipped"),
             ("ipl dropped", "IPL file(s) lost placements of models the game lacks (see the report)"),
@@ -401,8 +402,11 @@ pub fn plan_full(
     let map = if whole_map { Some(whole_map_files(&mut plan, usrdir, &all)?) } else { None };
     let mut source_ides: BTreeMap<PathBuf, Option<IdeMaps>> = BTreeMap::new();
     let mut target_ide: Option<IdeMaps> = None;
-    // Texture name -> database that should get it if the game has none: what the imported models ask for.
-    let mut needed: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+    // Texture name (lower case) -> model, database that should get it if the game has none, and the name as the
+    // first model wrote it: the game's lookup is case-sensitive (TextureDatabaseRuntime hash 0x7af44, no lowering),
+    // so an added row must carry the model's spelling.
+    let mut needed: BTreeMap<String, (String, &'static str, String)> = BTreeMap::new();
+    let mut spellings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for item in all.iter().filter(|i| !lower(&i.name).ends_with(".txd")) {
         if map.is_some() && item.entry.is_none() && below_data(&item.file).is_some() {
             continue; // written by whole_map_files
@@ -456,8 +460,9 @@ pub fn plan_full(
                     if at != "player.img" {
                         let database = IMAGES.iter().find(|(n, _)| *n == at).map_or("gta3", |i| i.1);
                         if let Ok(m) = mesh::load_dff(&c.data) {
-                            for t in m.texture_names().iter().filter(|t| !t.is_empty()) {
-                                needed.entry(lower(t)).or_insert((item.name.clone(), database));
+                            for t in m.texture_spellings().iter().filter(|t| !t.is_empty()) {
+                                needed.entry(lower(t)).or_insert((item.name.clone(), database, t.to_string()));
+                                spellings.entry(lower(t)).or_default().insert(t.to_string());
                             }
                         }
                     }
@@ -536,8 +541,9 @@ pub fn plan_full(
                     let database = IMAGES.iter().find(|(n, _)| *n == at).map_or("gta3", |i| i.1);
                     match mesh::load_dff(&c.data) {
                         Ok(m) => {
-                            for t in m.texture_names().iter().filter(|t| !t.is_empty()) {
-                                needed.entry(lower(t)).or_insert((item.name.clone(), database));
+                            for t in m.texture_spellings().iter().filter(|t| !t.is_empty()) {
+                                needed.entry(lower(t)).or_insert((item.name.clone(), database, t.to_string()));
+                                spellings.entry(lower(t)).or_default().insert(t.to_string());
                             }
                         }
                         Err(e) => plan.note("unchecked", at, &item.name, format!("textures not checked: {e}")),
@@ -692,9 +698,13 @@ pub fn plan_full(
             }
         }
     }
-    for (name, (model, database)) in needed {
+    for (key, (model, database, name)) in needed {
+        if let Some(other) = spellings.get(&key).filter(|v| v.len() > 1) {
+            let list = other.iter().cloned().collect::<Vec<_>>().join(", ");
+            plan.note("case variants", database, &name, format!("models spell it {list}; the row gets {name}, the others find nothing"));
+        }
         let target = plan.databases.iter().position(|d| d.name == database).or_else(|| plan.databases.iter().position(|d| d.name == "gta3"));
-        match (missing.remove(&name).unwrap_or_default(), target) {
+        match (missing.remove(&key).unwrap_or_default(), target) {
             (found, Some(k)) if !found.is_empty() => {
                 // The picture most TXDs give takes NAME (ties: the first read); a TXD with another picture gets
                 // NAME_<txd> (DECISIONS 105, 109).

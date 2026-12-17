@@ -234,8 +234,18 @@ impl GameFiles {
     }
 
     /// The file the game loads: mods first.
+    /// `mods/mods.img` is the MODS.IMG of the mods folder (patch modsimg, DECISIONS 121); it has no game copy.
     pub fn open(&mut self, name: &str) -> Result<Option<Box<dyn Read>>> {
         let mods = self.mods.clone();
+        if name == "mods/mods.img" {
+            let Some(p) = find_loose(&mods, "mods.img") else { return Ok(None) };
+            let rel = p.strip_prefix(&mods).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if rel != "MODS.IMG" {
+                self.wrong_case.push(format!("mods/{rel} (the patch opens mods/MODS.IMG)"));
+            }
+            self.from_mods.push(rel);
+            return Ok(Some(Box::new(File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?)));
+        }
         if let Some(p) = find_loose(&mods, name) {
             let rel = p.strip_prefix(&mods).unwrap_or(&p).to_string_lossy().replace('\\', "/");
             if let Some(own) = self.archives.get(name) {

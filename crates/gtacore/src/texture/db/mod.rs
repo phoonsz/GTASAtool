@@ -481,6 +481,25 @@ impl TextureDatabase {
         Err(format!("Texture \"{}\" has no {tag} record", e.name))
     }
 
+    /// The pixel encoding (ENC_*) of the record a platform's DAT holds for a texture, if it has one.
+    pub fn encoding_of(&self, index: usize, tag: &str) -> Option<u16> {
+        let original = self.entries.get(index)?.original_index?;
+        let p = self.platforms.iter().find(|p| p.tag.eq_ignore_ascii_case(tag))?;
+        if p.offsets.get(original).is_none_or(|&o| o < 0) {
+            return None;
+        }
+        read_header(p, original).ok().map(|h| h.encoding)
+    }
+
+    /// The first mip of a platform's record as stored (RLE undone): (encoding, width, height, bytes).
+    pub fn raw_first_mip(&self, index: usize, tag: &str) -> Result<(u16, u32, u32, Vec<u8>)> {
+        let e = self.entries.get(index).ok_or("No such texture")?;
+        let original = e.original_index.ok_or("New texture has no record")?;
+        let p = self.platforms.iter().find(|p| p.tag.eq_ignore_ascii_case(tag)).ok_or("No such platform")?;
+        let (h, w, hh, data) = read_first_mip(p, original, &e.name)?;
+        Ok((h.encoding, w, hh, data))
+    }
+
     /// The image and a description of where it came from.
     pub fn decode_described(&self, index: usize) -> Result<(ImageRGBA, String)> {
         let e = &self.entries[index];

@@ -698,3 +698,100 @@ fn pc_to_mobile_keeps_the_second_uv_set_in_the_weight_attribute_on_request() {
     // the option is not left on for the next conversion on this thread
     assert!(prepare_for_target("a.dff", &pc, Target::Mobile, PrepareOptions::default()).warnings.iter().any(|w| w.contains("UV sets")));
 }
+
+// ---- DECISIONS 120 ----
+
+/// Inserts `extra` at `pos` and adds its length to every container chunk (clump, geometry list, geometry, struct)
+/// that holds the position.
+fn insert_in_chunks(d: &mut Vec<u8>, pos: usize, extra: &[u8]) {
+    fn walk(d: &[u8], from: usize, to: usize, pos: usize, out: &mut Vec<usize>) {
+        let mut p = from;
+        while p + 12 <= to {
+            let size = at32(d, p + 4) as usize;
+            let end = p + 12 + size;
+            if p < pos && pos <= end {
+                out.push(p);
+                if matches!(at32(d, p), 0x10 | 0x1A | 0x0F) {
+                    walk(d, p + 12, end.min(to), pos, out);
+                }
+            }
+            p = end;
+        }
+    }
+    let mut headers = Vec::new();
+    walk(d, 0, d.len(), pos, &mut headers);
+    for h in headers {
+        let size = at32(d, h + 4) + extra.len() as u32;
+        set32(d, h + 4, size);
+    }
+    d.splice(pos..pos, extra.iter().copied());
+}
+
+#[test]
+fn pc_to_mobile_keeps_morph_target_zero_and_says_the_others_are_dropped() {
+    let mut pc = to_pc(&wdgl_clump(0, false));
+    let s = geometry_struct(&pc);
+    let struct_end = s + at32(&pc, s - 8) as usize;
+    set32(&mut pc, s + 12, 3); // three morph targets
+    let mut extra = Vec::new();
+    for _ in 0..2 {
+        extra.extend(words(&[0, 0, 0, 0, 1, 0]));
+        for v in 0..4u32 {
+            for f in [9.0f32 + v as f32, 9.0, 9.0] {
+                put32(&mut extra, f.to_bits());
+            }
+        }
+    }
+    insert_in_chunks(&mut pc, struct_end, &extra);
+    assert!(rw::check(&pc).errors.is_empty());
+    let r = convert::pc_to_wdgl(&pc);
+    assert!(r.ok, "{}", r.error);
+    assert!(r.warnings.iter().any(|w| w.contains("2 morph target(s) after the first dropped")), "{:?}", r.warnings);
+    // the vertices are the first target's: x from 0 to 2, not the 9s of the others
+    let g = rw::read_wdgl_geometries(&r.data);
+    assert_eq!((g[0].max_pos[0], g[0].max_pos[1]), (2.0, 2.0));
+    assert_eq!(at32(&r.data, geometry_struct(&r.data) + 12), 1);
+}
+
+#[test]
+fn wdgl_to_pc_keeps_a_collision_plugin_that_ends_in_zero_bytes() {
+    // the clump extension of a vehicle holds the collision plugin; the last words of its COL body can be zero
+    let mut d = wdgl_clump(0, false);
+    let plugin = chunk(0x0253_F2FA, &[[1u8, 2, 3, 4], [0; 4], [0; 4], [0; 4]].concat());
+    let ext = chunk(0x03, &plugin);
+    d.extend(&ext);
+    let size = (d.len() - 12) as u32;
+    set32(&mut d, 4, size);
+    let r = convert::wdgl_to_pc(&d);
+    assert!(r.ok, "{}", r.error);
+    let w = rw::check(&r.data);
+    assert!(w.errors.is_empty() && w.warnings.is_empty(), "{:?} {:?}", w.errors, w.warnings);
+    assert_eq!(&r.data[r.data.len() - 16..], &[[1u8, 2, 3, 4], [0; 4], [0; 4], [0; 4]].concat()[..]);
+}
+
+// Three UV sets (int_boxing07, range_main, int_rest_main of the PC gta_int.img): the PS2 geometry holds two, so the
+// first two are written and the third is dropped with a warning (DECISIONS 120).
+#[test]
+fn pc_to_ps2_keeps_two_of_three_uv_sets_and_says_so() {
+    use convert::{prepare_for_target, PrepareOptions, Target};
+    let mut pc = to_pc(&wdgl_clump(0, false));
+    let s = geometry_struct(&pc);
+    let n = at32(&pc, s + 8) as usize;
+    let uv1 = s + 16 + 4 * n;
+    let flags = at32(&pc, s);
+    set32(&mut pc, s, (flags & !0x00FF_0004) | 0x80 | (3 << 16));
+    let extra: Vec<u8> = (0..4 * n).flat_map(|i| (0.25 * i as f32 + 0.125).to_le_bytes()).collect();
+    pc.splice(uv1 + 8 * n..uv1 + 8 * n, extra);
+    let grow = 16 * n as u32;
+    let geometry = s - 24;
+    let list = find_chunk(&pc, 0x1A).unwrap();
+    for at in [4, list + 4, geometry + 4, geometry + 16] {
+        let v = at32(&pc, at);
+        set32(&mut pc, at, v + grow);
+    }
+    let r = prepare_for_target("a.dff", &pc, Target::Ps2, PrepareOptions::default());
+    assert!(r.ok, "{}", r.error);
+    assert!(r.warnings.iter().any(|w| w.contains("3 UV sets: only the first two are written")), "{:?}", r.warnings);
+    let back = gtacore::model::ps2::ps2_to_pc(&r.data).expect("reads back");
+    assert_eq!(back.triangles, 2);
+}

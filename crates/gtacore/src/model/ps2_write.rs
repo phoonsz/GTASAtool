@@ -51,8 +51,12 @@ fn read_geo(d: &[u8], body: usize, end: usize) -> Result<(Geo, Kids, (usize, usi
     if sets == 0 {
         sets = if flags & 0x80 != 0 { 2 } else { usize::from(flags & 0x04 != 0) };
     }
+    // The PS2 geometry holds two UV sets at most (the second is the cars' environment map). A third one is dropped and
+    // said (DECISIONS 120): it is read past, the first two are written.
+    let stored = sets;
     if sets > 2 {
-        return Err(format!("{sets} UV sets are not supported"));
+        NOTES.with(|n| n.borrow_mut().push(format!("{stored} UV sets: only the first two are written, the others dropped")));
+        sets = 2;
     }
     let mut p = st.1 + 16;
     let mut day = Vec::new();
@@ -70,6 +74,7 @@ fn read_geo(d: &[u8], body: usize, end: usize) -> Result<(Geo, Kids, (usize, usi
         }
         p += 8 * nv;
     }
+    p += 8 * nv * (stored - sets);
     let mut tris = Vec::new();
     for i in 0..ntri as usize {
         let t = get(d, p + 8 * i, 8)?;
@@ -642,6 +647,18 @@ fn geometry(d: &[u8], body: usize, end: usize) -> Result<Vec<u8>> {
     out.extend_from_slice(&with_pipeline_ids(d, materials, &ids));
     chunk(&mut out, 0x03, &e);
     Ok(out)
+}
+
+thread_local! {
+    static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `pc_to_ps2` with what it dropped on the way (the warnings of the conversion).
+pub fn pc_to_ps2_noted(d: &[u8]) -> Result<(Vec<u8>, Vec<String>)> {
+    NOTES.with(|n| n.borrow_mut().clear());
+    let r = pc_to_ps2(d);
+    let notes = NOTES.with(|n| n.take());
+    r.map(|bytes| (bytes, notes))
 }
 
 /// Rewrites every PC geometry of every clump as PS2 native geometry; chunks outside them are kept as they are.

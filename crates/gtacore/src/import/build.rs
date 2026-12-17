@@ -293,6 +293,7 @@ pub fn build(usrdir: &Path, list: &[ModLine], out: &Path, work: &Path, mapcache:
     let (outcome, _) = crate::data::minfo::make_for(GameFiles::with_mods(usrdir, &mods)?, false, true)?;
     report += &format!("MINFO.BIN: {outcome:?}\n");
     let _ = std::fs::remove_file(mods.join("models").join("MINFO.BIN.bak"));
+    report += &write_cinfo(usrdir, &mods)?;
     let mut files = GameFiles::with_mods(usrdir, &mods)?;
     let (limits, problems) = crate::data::limits::check(&mut |n: &str| files.open(n), mapcache)?;
     report += "== limits\n";
@@ -307,6 +308,31 @@ pub fn build(usrdir: &Path, list: &[ModLine], out: &Path, work: &Path, mapcache:
     }
     std::fs::write(out.join("build-report.txt"), &report).map_err(|e| fail(out, e))?;
     Ok(report)
+}
+
+/// mods/models/CINFO.BIN computed from the built game files (DECISIONS 110); not written when the game's own fits.
+pub fn write_cinfo(usrdir: &Path, mods: &Path) -> Result<String> {
+    let mut files = GameFiles::with_mods(usrdir, mods)?;
+    let computed = match crate::data::cinfo::compute(&mut |n: &str| files.open(n)) {
+        Ok(c) => c,
+        Err(e) => return Ok(format!("CINFO.BIN: not made ({e})\n")),
+    };
+    let bytes = computed.cinfo.to_bytes();
+    let mut own = Vec::new();
+    if let Some(mut r) = files.original("models/cinfo.bin")? {
+        std::io::Read::read_to_end(&mut r, &mut own).map_err(|e| format!("models/CINFO.BIN: {e}"))?;
+    }
+    let mut text = String::new();
+    for n in computed.notes.iter().take(10) {
+        text += &format!("CINFO.BIN note: {n}\n");
+    }
+    if own == bytes {
+        return Ok(text + "CINFO.BIN: the game's own fits\n");
+    }
+    let dest = mods.join("models").join("CINFO.BIN");
+    std::fs::create_dir_all(dest.parent().unwrap_or(mods)).map_err(|e| format!("{}: {e}", dest.display()))?;
+    std::fs::write(&dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(text + &format!("CINFO.BIN: written ({} collision items, {} IPL items)\n", computed.cinfo.col_items.len(), computed.cinfo.ipl_items.len()))
 }
 
 #[cfg(test)]

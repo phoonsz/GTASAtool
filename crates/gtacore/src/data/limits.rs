@@ -24,8 +24,9 @@ impl Limit {
 }
 
 /// Collision models the game records while it reads the map: the ColModel pool's size (10150), or 20000 with the
-/// SA_Patcher patch `mapcache` (which also stops the game from using models/CINFO.BIN). The loader only knows COLL,
-/// COL2 and COL3 blocks: a COL4 block ends the file's loading.
+/// SA_Patcher patch `mapcache` (which also stops the game from using models/CINFO.BIN). Only the streaming loader
+/// (FUN_0033bb88) reads COL4 blocks; the first-time loader (FUN_003edb7c, every COL slot at map load) and the by-name
+/// loader know COLL, COL2 and COL3 and stop at any other tag (DECISIONS 120).
 pub const COL_MODELS: usize = 10150;
 pub const COL_MODELS_MAPCACHE: usize = 20000;
 

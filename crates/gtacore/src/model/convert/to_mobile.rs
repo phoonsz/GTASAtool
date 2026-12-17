@@ -24,8 +24,13 @@ pub(super) fn mobile_geometry(input: In, gp: usize, list_end: usize, g: u32, lis
     if flags & 0x01000000 != 0 {
         return Err(format!("geometry {g} is already native (mobile) data"));
     }
-    if morphs != 1 {
-        return Err(format!("geometries with {morphs} morph targets are not supported"));
+    if morphs == 0 {
+        return Err("the geometry has no morph target (no vertices)".into());
+    }
+    // The game draws morph target 0 only (RpGeometryGetMorphTarget(geometry, 0) everywhere; the instancers read the
+    // count and ignore it), so the others are dropped and said (DECISIONS 120).
+    if morphs > 1 {
+        res.warnings.push(format!("geometry {number}: {} morph target(s) after the first dropped (the game draws target 0 only)", morphs - 1));
     }
     if nv > 65535 {
         return Err("more than 65535 vertices cannot be indexed with 16 bits".into());

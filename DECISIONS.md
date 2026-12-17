@@ -911,3 +911,187 @@ gtacore, gtatool and gtatool-gui. Older entries say GtaTools / gtatool.
   are defined but not placed. Spawn point from the mod's readme: 22.05, -83.86, 804.58, interior 0.
 - Tests: build::tests::a_new_map_gets_free_ids_its_own_files_and_gta_dat_lines,
   texdb::ps3_import_of_a_new_txd_keeps_the_game_picture_of_a_shared_name.
+
+## 110. `game cinfo`: models/CINFO.BIN computed from the game's IDE, IPL and COL files (2026-12-16)
+- Format (little-endian, made on a PC debug build: padding is 0xCD): i32 n + n x 48-byte CColAccelItem (min, max, centre,
+  radius, i32 model, u8 level, u8 has volumes, 2 pad); i32 n + n x i32 section sizes; 256 x 52-byte IplDef (always 256);
+  i32 n + n x 24-byte CColDefAccelItem (CRect left/top/right/bottom, i16 first/last model, in-memory-always, interior,
+  2 pad); i32 n + n x 20-byte CIplAccelItem. `data::cinfo::Cinfo` parses and writes it; `compare` reports per table.
+- `GTASAtool game cinfo USRDIR OUT.BIN [--compare ORIG.BIN] [--no-mods]` runs the game's own STATE_SAVING path
+  (CColAccel.cpp, CGame::Initialise): default.dat then gta.dat in order (IDE builds the model table; tobj `_nt`/`_dy`
+  twins share the first one's collision, which is why 10 COL blocks are not recorded); at the first IPL line object.dat
+  makes its models dynamic (CDummyObject, dummy pool; the file is comma separated), the COL and IPL slots are numbered
+  in image order (gta3, gta_int, the IMG lines), and every COL slot is loaded in slot order by LoadCollisionFileFirstTime
+  (a block's own model id, else its name; a model that does not own its collision is skipped) = table 1 and the
+  collision file bounds (every placement with a collision model of level > 0 adds its bound rect; grown by 120).
+  Each text IPL then creates its placements (pools of 13000 buildings and 2802 dummies with CPool::New/Delete),
+  SetupRelatedIpls loads its `<name>_stream*` IPLs for their bounds (LoadIplBoundingBox: bound rect union, grown by 200,
+  350 when a model draws beyond 150; first/last pool index per type; saved copy = IplDef) in disk order from where the
+  last read ended (GetNextFileOnCd), AddBuildingInstancesToWorld applies LOD links (children counts, underwater,
+  shared LOD collision, LOD distance 400, big building flag) and addIPLEntity records the streamed placements whose
+  action is not 0 = items and sections; the streams are then removed (their pool slots free again). Streamed IPLs no
+  text IPL owns (barriers1, truthsfarm...) are loaded at the end (LoadAllRemainingIpls).
+- Floats follow the PC build's x87: every statement is evaluated in extended precision and stored as an f32
+  (CMatrix::SetRotate, matrix * vector, the heading transform). Plain f32 maths gives 4 IPL bounds and 18 collision file
+  bounds one ulp away from the original; with the statement rule all records are equal.
+- Result on the original PS3 files (archives only, `--no-mods`): all five tables identical, 565180 bytes, byte for byte
+  equal to models/CINFO.BIN. Without --no-mods the mods folder is read as the game reads it.
+- `game build` now also writes mods/models/CINFO.BIN from the built files when it differs from the game's own (an
+  error computing it is reported, not fatal: patch `mapcache` makes the game ignore the file anyway).
+- Not modelled: placements of models with no collision model (the game crashes; a note is printed), a streamed
+  IPL loaded a second time with real entities (the cache is written once).
+- Tests: tests/cinfo.rs (mini game: records, round trip and comparison, build writes the file).
+
+## 111. PVRTC 4bpp decoder follows the reference arithmetic exactly (2026-12-16)
+- The 4bpp decoder (codec.rs `decode_pvrtc4`) used 8-bit endpoint colours and one division: up to 4 levels off the reference
+  in colour on ~96% of texels and a different alpha scale. It now works as the 2bpp one and Imagination's PVRTDecompress:
+  endpoints at 5 bits (alpha 4), four neighbour blocks with weights summing to 16, then (x>>1)+(x>>6) for colour, x+(x>>4)
+  for alpha, then the modulation mix 0/3/5/8 (punch-through table 0/4/4/8, code 2 = alpha 0). Checked bit for bit against
+  the independent crate texture2ddecoder 0.1.2 (random blocks, 4bpp 4x4..64x64, non-square; 2bpp RGB 8x4..128x32): 0 texels differ.
+  ETC1 and DXT1/DXT5 decoders were compared the same way: ETC1 identical, DXT identical (DXT1 3-colour texel 3 is transparent
+  here, opaque black there; DXT5 colour block is always 4-colour here, as in D3D).
+- 2bpp (0x8C01) stays RGB: alpha is ignored, as the format name says. 3-bit alpha is used as 2*a of 15 (translucent texels
+  top out at 238, not 255): on 78 game 4bpp textures this matched the DXT copies better than bit replication (46 textures
+  against 13), so it stays. Open: whether the real PowerVR hardware shows 255.
+- PVR copies of non-square textures are square (PVRTC1) and stretched; compare after resampling (DECISIONS 41).
+- Measured, the PVR 4bpp copies of fences are blurry at the edges (inherent to PVRTC), their colour is garbage under alpha 0.
+- Tests: tests/codec_quality.rs (hand-made opaque/translucent/punch-through/2bpp blocks, wrap at the edges, golden hashes).
+
+## 112. PVRTC encoder (4bpp RGBA and 2bpp RGB) (2026-12-16)
+- There was no PVRTC encoder. `texture::encode_pvrtc_level(img, four_bpp)` and `encode_pvrtc_chain` (pvrtc_enc.rs, written
+  for this project, power-of-two sizes only). A pixel is a bilinear blend of the colours of four blocks, so the blocks are
+  solved together: start from the principal axis of each block, quantise (RGB554/555 or ARGB3443/3444), pick the modulation
+  with the exact decoder arithmetic, solve A and B by least squares over the whole image (Gauss-Seidel, 2x2 per block),
+  repeat up to 14 rounds, stop after two rounds without a 0.5% gain, keep the best round. 2bpp: direct bits or interpolated
+  cells per block, stored cells tuned together with the texels derived from them.
+- Alpha: soft alpha (16..239 within reach of a block) uses the alpha form; hard 0/255 uses opaque endpoints with the
+  punch-through table, so cut-outs give exact 0/255. Colour error is weighted by alpha.
+- Round trip PSNR (generated 128x128): PVR4 37-39 dB, PVR2 32-38, DXT1 37-47. Game textures (ETC copy as source, 168): PVR4
+  39.0 dB, PVR2 35.8, DXT1 47.3. Alpha of soft-alpha game textures is only 20-27 dB (unity1, dukbrid1_LAS, comptfurnitsign3,
+  wattsstax1_LAe): a 3-bit alpha capped at 238, 4x4 blocks and bilinear blending cannot hold fine alpha detail.
+- Jitter (owner, otb_numbers 2bpp: text edges dotted, the game's PVR smooth; PSNR hides it). Cause found: the 2bpp
+  interpolated-cell mode (stored cells exact, the texels between them averaged) puts a checkerboard along edges, and the
+  encoder picked it whenever it was a little closer in MSE. Not the cause: punch-through (4bpp opaque images never use
+  it), endpoint oscillation (A/B dumped from the game's file and ours look alike; pulling A and B towards their
+  neighbours changed nothing visible and hurt non-tiling images), 4bpp (its modulation is per texel). Fix: block by block,
+  a smooth block (source range under 60 levels) keeps the interpolated cells only if they are closer; a contrasty block
+  (text, edges) takes direct bits even when they are up to 2.5 times worse in error, and the modulation choice carries a
+  small cost for differing weights of side-by-side texels (10 per weight step). Direct bits everywhere was tried: it
+  dithers smooth ramps. Cost: otb_numbers 24.93 -> 24.80 dB, 2bpp game average 35.83 -> 35.49 dB; encode 336 ms per
+  2bpp texture (speed declared unimportant). The PNGs out/show_*_fixed.png are the check; simple numbers (Laplacian of
+  the error, 3x3 median speckle, diagonal energy) did not separate dotted from smooth.
+- Test: pvrtc_flat_and_smooth_images_come_out_without_dither.
+- Not wired into `texdb` saving (no StoreAs variant): the owner decides first. No reference encoder (PVRTexTool) available to
+  compare; none was downloaded.
+- Tests: codec_quality (round trip floors, cut-out exact, tiny sizes, size refusal, chain length).
+
+## 113. DXT encoder: endpoints refitted (2026-12-16)
+- The colour block used the two pixels of extreme luminance. Now also the ends of the principal axis, each refitted by least
+  squares from the indices for up to 4 rounds, best error kept; DXT5 alpha also tries the 0/255 layout. Game textures (168):
+  DXT1 47.00 -> 47.30 dB, DXT5 colour 46.79 -> 47.07, DXT5 alpha 94.70 -> 95.35; noise image 36.62 -> 37.26.
+- ETC1 still has no encoder.
+
+## 120. Conversion sweep: what blocked or lost data, and the fixes (2026-12-16)
+
+Method: `.claude\skills\convert-sweep` (every DFF/COL/IPL of PC, PS2, PS3 files through the converters, CSV + failure
+groups) and `GTASAtool img import-check TARGET.img SOURCE` (new: what the GUI's bulk replace blocks, one line per file).
+Results (files that failed or were blocked, before -> after): PC->PS3 0 failures but 1 COL (peds.col); PS2->PS3/PC
+import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 DFF refused, now 0.
+- **IPL "map placement differs" (354 files of the PS2 gta3.img and gta_int.img into a PS3 or PC archive).** True without
+  IDE files: the ids of the PS2 differ from the PC and PS3 ones (DECISIONS 83). New `ipl convert IN OUT --from-ide DIR
+  --to-ide DIR` (binary: `ipl::remap`; text: `mapfiles::ipl`), also `img replace` and `img import-check` with the same
+  two options: the ids are renumbered by model name and the count rule is not applied to a renumbered file. Placements of
+  models the target does not define are dropped (binary) or keep their id (text) and are listed as WARNINGS, never
+  silently. PC/PS3/Android share one numbering: without the options IPL is checked and copied. `ipl check` reads header
+  offsets and counts (binary) and sections and `inst` lines (text). Tests: iplfile.rs.
+- **PS3 rccam.dff -> PC ended 16 bytes short** (the clump extension holds the collision plugin whose last words are zero;
+  `to_pc` cut the file at the last non-zero byte). Now the end is the larger of that and the declared clump size when
+  the latter fits in the file (a declared size that is too small, DECISIONS 31, still loses to the data; the first
+  version of this fix cut at the declared size and broke 12000 PS3 models: the sweep showed it). Test: model.rs
+  wdgl_to_pc_keeps_a_collision_plugin_that_ends_in_zero_bytes.
+- **COL files as a whole** (`model::colfile`, `col check`, `col convert IN OUT pc|mobile|ps2`): a strict block walker.
+  peds.col (PC and PS2 alike) declares male01, fatmale02 and b_wom1 one byte too long: the next block is taken where its
+  fourcc is (within 16 bytes) and each case is a warning. COL3 -> COL2 for the PS2 (all PS2 files are COL2): the 12 shadow
+  header bytes go, offsets move up; a shadow mesh (flag 0x10, 17 files of the PC gta3.img) is dropped with a warning
+  (COL2 has none; unverified in PCSX2). Offsets/counts/vertices of every block are checked; the 3D view's reader does not
+  read peds.col's COLL blocks (counts do not follow its COL1 layout; cause not found), so version 1 and 4 blocks get no
+  vertex check.
+- **COL4 is written as COL3.** Three PS3 loaders read collision files: the streaming loader FUN_0033bb88 (LoadCollisionFile)
+  compares the tag with COLL, COL2, COL3 and COL4 (four readers, as in the Android source); the first-time loader
+  FUN_003edb7c (every COL slot at map load, Android LoadCollisionFileFirstTime) and the by-name loader
+  (ghidra\decompiled\eboot\part_019.c ~21957) know only COLL, COL2 and COL3 and stop at any other tag. So a COL4 block makes
+  the models after it get no bounds at map load; `limits.rs` and entry 105 were right that COL4 ends loading there (a first
+  note of this entry said the opposite, from the streaming loader alone; corrected). Android Ver4 differs from Ver3 by one
+  field, `m_pShadEdges`, at the end of the header: `colfile::convert` writes COL4 as COL3 for every target (4 bytes
+  removed, offsets above them moved up) and warns when the shadow edge list was in use (it stays in the block, unused).
+  For the PS2 it goes on to COL2 through the COL3 path. Test: colfile.rs col4_becomes_col3_for_every_target_and_col2_for_the_ps2
+  (COL3 + COL4 + COL3 gives three COL3 blocks, the middle one identical to its COL3 twin). No shipped file has a COL4 block;
+  the Ver4 layout is the Android source's, not checked on a real file.
+- **Morph targets.** `to_mobile` refused geometries with more than one. The game uses target 0 only
+  (`RpGeometryGetMorphTarget(g, 0)` everywhere in the Android source, the instancers read the count and ignore it), so
+  target 0 is kept and the others dropped with a warning naming how many. No file of the PC, PS2 or PS3 IMGs has more
+  than one (the refusal never fired in the sweeps). Test: model.rs pc_to_mobile_keeps_morph_target_zero_...
+- **UV sets.** The mobile native format holds ONE set by design: shipped PS3 vehicles (elegant.dff) have flags with 2 sets
+  (0x010208F3) and a buffer of one (declared 3004 bytes, stored 2516 = 4 bytes less per vertex), and
+  `_rpGeometryNativeRead` cuts the count to 1 (entry 95). So dropping the second set is what the game's own files are;
+  only the option `--uv2-in-weights` keeps it (in the bone weight attribute; stock shaders ignore it). Making the game USE
+  it is an EBOOT + shader job (the car env2 patch of sa_patches). PS2: 3 sets (int_boxing07, range_main, int_rest_main of
+  the PC gta_int.img) were refused; now the first two are written and the third is dropped with a warning. Test: model.rs
+  pc_to_ps2_keeps_two_of_three_uv_sets_and_says_so.
+- Left as they are: texture count notes (370 per PS2 import: the model asks for more or fewer textures than the entry),
+  "N triangles were rebuilt but the header says M" (20 PS3 files whose header disagrees with their bin mesh).
+
+## 121. `img mods-img`: USRDIR/mods/MODS.IMG for the EBOOT patch modsimg (2026-12-16)
+- With the PS3 patch `modsimg` (sa_patches, ghidra\scripts\patch_modsimg.py) the game opens `mods/MODS.IMG` (exactly this
+  spelling; the console's file system is case sensitive) and, while it reads each archive's directory, gives every entry
+  whose name equals a MODS.IMG entry (case ignored, whole 24-byte field) MODS.IMG's position and size. Covered: the
+  streamed archives (texdb/gta3.img, gta_int.img, cutscene.img, data/paths/carrec.img, data/script/scriptps3.img, any
+  gta.dat IMG line), the clothes directory of texdb/player.img and the cutscene directory of anim/cuts.img (.CUT, .IFP).
+  anim/anim.img is never read by the PS3 game (only listed in its archive cache); its 133 IFPs are all in gta3/gta_int.img
+  too and stream from there. Cutscene .DAT files are read loose from anim/cuts/<name>.DAT, never from cuts.img.
+- Only replacement: names, order and count of the original directories stay as they are, so MINFO.BIN (entries 64, 99)
+  needs nothing; a name that no archive has is never read. The command therefore refuses such names unless `--new`, and
+  warns (exit 1) about names only in anim.img or .DAT names of cuts.img. Names: 1-23 characters (the game's 24-byte field
+  with its zero). Entries must start below sector 0x100000 (2 GB): the patch uses that bit for cutscene positions.
+- `game cinfo` reads a COL or IPL entry of MODS.IMG instead of the original's and orders its read after the gta.dat
+  images (MODS.IMG is opened after them, so its CdStream handle sorts after theirs). `GameFiles::open("mods/mods.img")` is
+  the mods folder's MODS.IMG (a different case is listed in `wrong_case`).
+- Source: the PS3 EBOOT (addresses in .claude\skills\eboot-code-patch\addresses.md, section "Mods image"); the stock
+  directories were checked in the PS3 obbs: realSize 0 everywhere and every archive's entries back to back.
+  Tests: modsimg.rs (names, targets, refusals, GameFiles), cinfo.rs mods_img_entry_replaces_the_collision_file.
+
+## 122. PS2 16 bit positions: the grid comes from the material's vertex program, not the prelit flag (2026-12-16)
+
+- The owner saw the 3D markers (cylinder.dff, hoop.dff) tiny with the PS2 map. They are geometry WITHOUT prelit colours
+  whose materials use vertex program 0x53F20081 (a prelit program); the reader chose the 1/1024 grid by the prelit flag,
+  so they came out 8 times too small. diamond_3.dff (prelit, 0x80) was right.
+- Rule now (`ps2.rs` material_grid_128): per split, the material's plugin 0x1F id decides: 0x80/0x81/0x83/0x8F -> 1/128,
+  0x85/0x87/0x89/0x8B -> 1/1024; any other id (0x84 on vehicles, 0xB0 on reefer) or none -> the prelit flag, as before.
+- Checked on the owner's PS2 GTA3.IMG: 30 geometries change (19 with 0x81, 11 with 0x83: markers, cables, goggles, LA
+  night windows, sfse night lights, ...). Each converted model's extents now equal the PS3 model of the same name within
+  the 16 bit step. The 60 vehicles with 0x84 are left on the old rule (not checked).
+- The writer (`ps2_write.rs`) already pairs 0x81 with prelit only, so its output is unchanged.
+
+## 123. Added texture rows keep the model's spelling: the game's lookup is case-sensitive (2026-12-16)
+- The owner saw compfukhouse3 (PS2 map) drawn white. Its PS2 model asks for `Bow_dlct_plstr_cnrb`, which the PS3
+  database lacked; the import added it as `bow_dlct_plstr_cnrb` (the lower-cased key it collects names under).
+- TextureDatabaseRuntime finds a row by the hash at PS3 0x7af44 (`h = h*33 + byte`, then `h + (h >> 5)`) over the
+  name exactly as passed; GetTexture (0x81ef0) and its caller 0x66eb0 do not lower it. So a row that differs only in
+  case is never found and the material has no texture. The original game: 0 model texture names that match a row only
+  case-insensitively (12964 gta3 models). The PS2-map build: 6, all added rows (Bow_dlct_plstr_cnrb, SW_Sale_01,
+  SW_WhatU, lan2superLOD01, lan2superLOD02, nitwin01_LA_m). The TXD part of NAME_<txd> is lower case in every
+  original row (1073 of 1073 real ones), so those rows are left as they are.
+- `mesh::Material` keeps `spelling` (the name as written; `texture` stays lower case for the lookups that use it) and
+  `Model::texture_spellings()` gives one spelling per name. The import's `needed` keeps the first model's spelling; the row and its NAME_<txd> children get it. Two
+  spellings of one name among the imported models are reported as "case variants" (one row cannot serve both).
+- Checked on the rebuilt PS2 map: 0 case-only mismatches in gta3 and gta_int. No unit test (the import needs a
+  convertible model; none is built in the tests).
+
+## 124. PS2 geometry flagged with normals but sent without them loses the flag (2026-12-16)
+- The owner found the Four Dragons casino interior wrong in the PS2-map build: black pagoda roofs, the ceiling gone
+  (the sky showed through). The models, vertex colours, texture names and pictures all matched the PS3 originals.
+  The difference: the PS2 triad_main geometry has flags 0x1001E (normals) but its VIF data holds no normal unpack, so
+  the PC/mobile geometry carried the normals flag with every normal 0. The PS3 originals of these interiors have real
+  normals (0x1001F) and the PS3 lights them; with zero normals the lighting is broken.
+- The PS2 building pipelines do not use normals (prelit colours only), so the literal port is a geometry with no
+  normals: `ps2_to_pc` now sets the normals flag only when some vertex has a decoded normal.

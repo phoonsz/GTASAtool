@@ -81,3 +81,39 @@ pub fn build(usrdir: &Path, list: &Path, out: &Path, mapcache: bool) -> Result<u
     println!("report: {}", out.join("build-report.txt").display());
     Ok(u8::from(report.contains("THE GAME WILL NOT LOAD")))
 }
+
+/// `game cinfo USRDIR OUT.BIN [--compare ORIGINAL.BIN] [--no-mods]`: models/CINFO.BIN computed from the game's own
+/// IDE, IPL and COL files (DECISIONS 110). --no-mods reads the archives only. Exit 1 when --compare finds a difference.
+pub fn cinfo(usrdir: &Path, out: &Path, o: &crate::Options) -> Result<u8> {
+    use gtacore::data::cinfo::{compare, compute, Cinfo};
+    let mut files = gtacore::data::minfo::GameFiles::new(usrdir)?;
+    let computed = if o.no_mods { compute(&mut |n: &str| files.original(n))? } else { compute(&mut |n: &str| files.open(n))? };
+    let bytes = computed.cinfo.to_bytes();
+    std::fs::write(out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    let c = &computed.cinfo;
+    println!("{}: {} bytes; {} collision items, {} sections, {} IPL items, {} collision files", out.display(), bytes.len(), c.col_items.len(), c.sections.len(), c.ipl_items.len(), c.col_defs.len());
+    for n in computed.notes.iter().take(20) {
+        println!("NOTE: {n}");
+    }
+    if o.compare.is_empty() {
+        return Ok(0);
+    }
+    let orig = std::fs::read(&o.compare).map_err(|e| format!("{}: {e}", o.compare))?;
+    if orig == bytes {
+        println!("identical to {} (byte for byte)", o.compare);
+        return Ok(0);
+    }
+    let diffs = compare(c, &Cinfo::parse(&orig)?);
+    for d in &diffs {
+        if d.identical() {
+            println!("{:<22} identical ({} records)", d.table, d.ours);
+        } else {
+            println!("{:<22} {} of {} differ (original {})", d.table, d.different, d.ours, d.theirs);
+            if let Some(f) = &d.first {
+                println!("    first: {f}");
+            }
+        }
+    }
+    println!("bytes: {} computed, {} original", bytes.len(), orig.len());
+    Ok(1)
+}

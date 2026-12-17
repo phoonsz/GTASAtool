@@ -44,9 +44,9 @@ use crate::Result;
 const BLOCK_W: usize = 8;
 const BLOCK_H: usize = 4;
 
-type Channels = [i32; 4];
+pub(super) type Channels = [i32; 4];
 
-fn colour_a(w: u32) -> Channels {
+pub(super) fn colour_a(w: u32) -> Channels {
     let f = |shift: u32, mask: u32| ((w >> shift) & mask) as i32;
     if w & 0x8000 != 0 {
         let b4 = f(1, 0xF);
@@ -57,7 +57,7 @@ fn colour_a(w: u32) -> Channels {
     }
 }
 
-fn colour_b(w: u32) -> Channels {
+pub(super) fn colour_b(w: u32) -> Channels {
     let f = |shift: u32, mask: u32| ((w >> shift) & mask) as i32;
     if w & 0x8000_0000 != 0 {
         [f(26, 0x1F), f(21, 0x1F), f(16, 0x1F), 0xF]

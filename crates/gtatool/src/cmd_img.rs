@@ -166,6 +166,13 @@ pub fn replace(archive: &Path, out: &Path, files: &[String], o: &Options) -> Res
             return Err(format!("'{name}' is not in the archive (use 'img add')"));
         };
         let mut data = read_file(&input)?;
+        let renumbered = if let Some((bytes, warnings)) = renumbered_ipl(&name, &data, o)? {
+            warnings.iter().for_each(|w| println!("WARNING {name}: {w}"));
+            data = bytes;
+            true
+        } else {
+            false
+        };
         if o.target.target.is_some() {
             // COL, IFP and IPL are adapted to the entry they replace.
             let adapted = gtacore::import::adapt::adapt_for_entry(&name, &data, &img::exact_bytes(&a.entries[index]));
@@ -175,10 +182,11 @@ pub fn replace(archive: &Path, out: &Path, files: &[String], o: &Options) -> Res
             for w in &adapted.warnings {
                 println!("WARNING {name}: {w}");
             }
-            for p in &adapted.problems {
+            let problems: Vec<&String> = adapted.problems.iter().filter(|p| !(renumbered && p.starts_with("map placement differs"))).collect();
+            for p in &problems {
                 println!("{} {name}: {p}", if o.force { "WARNING" } else { "ERROR" });
             }
-            if !adapted.problems.is_empty() && !o.force {
+            if !problems.is_empty() && !o.force {
                 return Ok(1);
             }
             data = adapted.data;
@@ -225,4 +233,131 @@ pub fn remove(archive: &Path, out: &Path, names: &[String]) -> Result<u8> {
     write_file(out, &a.build()?)?;
     println!("wrote {}", out.display());
     Ok(0)
+}
+
+/// `img import-check TARGET.img SOURCE.img|FOLDER`: what the GUI's bulk replace dialog does to every file of SOURCE
+/// that the TARGET archive holds (DECISIONS 120): convert for the entry's platform, adapt COL/IFP/IPL to the entry,
+/// check for the archive. One line per file: `ok|note|blocked<TAB>name<TAB>reasons`. Nothing is written.
+pub fn import_check(target: &Path, source: &Path, o: &Options) -> Result<u8> {
+    let archive = Archive::load(target)?;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    if source.is_dir() {
+        for f in files_in(source, false)? {
+            files.push((file_name(&f), read_file(&f)?));
+        }
+    } else {
+        for e in &Archive::load(source)?.entries {
+            files.push((e.name.clone(), img::exact_bytes(e)));
+        }
+    }
+    let (mut blocked, mut absent) = (0, 0);
+    for (name, data) in files {
+        let l = lower(&name);
+        if ![".dff", ".col", ".ipl", ".ifp"].iter().any(|e| l.ends_with(e)) {
+            continue;
+        }
+        let Some(index) = archive.find(&name) else {
+            absent += 1;
+            continue;
+        };
+        let entry = img::exact_bytes(&archive.entries[index]);
+        let (mut data, mut notes, mut problems, mut converted) = (data, Vec::new(), Vec::new(), false);
+        let mut renumbered = false;
+        match renumbered_ipl(&name, &data, o) {
+            Ok(Some((bytes, warnings))) => (data, notes, renumbered) = (bytes, warnings, true),
+            Ok(None) => {}
+            Err(e) => problems.push(format!("Convert failed: {e}")),
+        }
+        let adapted = gtacore::import::adapt::adapt_for_entry(&name, &data, &entry);
+        data = adapted.data;
+        notes.extend(adapted.warnings);
+        // The count rule exists because the ids of another game are wrong; renumbered by name they are not.
+        let adapt_problems: Vec<String> = adapted.problems.into_iter().filter(|p| !(renumbered && p.starts_with("map placement differs"))).collect();
+        if l.ends_with(".dff") {
+            let target = if convert::classify_dff(&entry) == convert::DffKind::MobileNative { convert::Target::Mobile } else { convert::Target::Pc };
+            let conv = ops::convert_dff_for_entry(&name, &data, &entry, target, &convert::PrepareOptions::default());
+            if conv.ok {
+                data = conv.data;
+                notes.extend(conv.warnings);
+                converted = true;
+            } else {
+                problems.push(format!("Convert failed: {}", conv.error));
+            }
+        }
+        let mut check = ops::check_for_archive(&name, &data, converted, &archive, Some(index));
+        problems.append(&mut check);
+        problems.extend(adapt_problems);
+        let (status, text) = if !problems.is_empty() {
+            blocked += 1;
+            ("blocked", problems.join("; "))
+        } else if !notes.is_empty() {
+            ("note", notes.join("; "))
+        } else {
+            ("ok", String::new())
+        };
+        println!("{status}\t{name}\t{text}");
+    }
+    println!("# {blocked} blocked, {absent} file(s) not in the target archive");
+    Ok(0)
+}
+
+/// An IPL file with the model ids of the target game's IDE files (`--from-ide` and `--to-ide` folders); None without
+/// them or for other files (DECISIONS 120).
+fn renumbered_ipl(name: &str, data: &[u8], o: &Options) -> Result<Option<(Vec<u8>, Vec<String>)>> {
+    if !lower(name).ends_with(".ipl") || o.from_ide.is_empty() || o.to_ide.is_empty() {
+        return Ok(None);
+    }
+    let from = gtacore::import::ipl::read_ide(Path::new(&o.from_ide)).0;
+    let to = gtacore::import::ipl::read_ide(Path::new(&o.to_ide)).1;
+    gtacore::import::iplfile::convert(data, Some((&from, &to))).map(Some)
+}
+
+/// USRDIR/mods/MODS.IMG for the EBOOT patch modsimg (DECISIONS 121): the files of `folder` (top level), each
+/// replacing the entry of the same name in any game archive. With --game USRDIR it says which archives; names no
+/// archive has are refused unless --new.
+pub fn mods_img(folder: &Path, out: &Path, o: &Options) -> Result<u8> {
+    use gtacore::archive::modsimg;
+    if out.exists() && !o.force {
+        return Err(format!("{} already exists (use --force to overwrite it)", out.display()));
+    }
+    let mut files = Vec::new();
+    for p in files_in(folder, false)? {
+        if p.canonicalize().ok() == out.canonicalize().ok() {
+            continue;
+        }
+        files.push((file_name(&p), read_file(&p)?));
+    }
+    if files.is_empty() {
+        return Err(format!("no files in {}", folder.display()));
+    }
+    files.sort_by_key(|f| f.0.to_ascii_lowercase());
+    let mut dirs = Vec::new();
+    if o.game.is_empty() {
+        if !o.new {
+            return Err("img mods-img needs --game USRDIR (to check the names), or --new to skip the check".into());
+        }
+    } else {
+        let mut game = gtacore::data::minfo::GameFiles::new(Path::new(&o.game))?;
+        for image in modsimg::GAME_IMAGES {
+            match game.open(image)? {
+                Some(mut r) => dirs.push((image.to_string(), modsimg::directory_names(&mut r, image)?)),
+                None => println!("WARNING: {image} not found in {}", o.game),
+            }
+        }
+    }
+    let (bytes, targets) = modsimg::build(&files, &dirs, o.new)?;
+    let mut unused = 0;
+    for t in &targets {
+        match (&t.unused, dirs.is_empty()) {
+            (_, true) => println!("{}", t.name),
+            (None, false) => println!("{:<24} replaces it in {}", t.name, t.images.join(", ")),
+            (Some(why), false) => {
+                unused += 1;
+                println!("WARNING: {:<24} not used: {why}", t.name)
+            }
+        }
+    }
+    write_file(out, &bytes)?;
+    println!("wrote {}: {} file(s), {} bytes; put it in USRDIR/{} (needs the modsimg patch)", out.display(), files.len(), bytes.len(), modsimg::PATH);
+    Ok(u8::from(unused > 0))
 }

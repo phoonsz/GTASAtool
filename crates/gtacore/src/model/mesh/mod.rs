@@ -12,14 +12,16 @@ pub use render::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
-    /// Empty = untextured.
+    /// Empty = untextured. Lower case.
     pub texture: String,
+    /// The texture name as the model writes it (the PS3 game looks rows up case-sensitively, DECISIONS 123).
+    pub spelling: String,
     pub colour: [u8; 4],
 }
 
 impl Default for Material {
     fn default() -> Self {
-        Material { texture: String::new(), colour: [255; 4] }
+        Material { texture: String::new(), spelling: String::new(), colour: [255; 4] }
     }
 }
 
@@ -100,6 +102,19 @@ impl Model {
     }
 
     /// Distinct, in order of first use.
+    /// Texture names as the model writes them, one per lower-case name (the first spelling met).
+    pub fn texture_spellings(&self) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut out: Vec<String> = Vec::new();
+        for m in self.parts.iter().flat_map(|p| &p.materials) {
+            if !m.texture.is_empty() && !seen.contains(&m.texture) {
+                seen.push(m.texture.clone());
+                out.push(if m.spelling.is_empty() { m.texture.clone() } else { m.spelling.clone() });
+            }
+        }
+        out
+    }
+
     pub fn texture_names(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for m in self.parts.iter().flat_map(|p| &p.materials) {
@@ -218,7 +233,8 @@ fn read_materials(r: &Reader, list: Child) -> Vec<Material> {
         }
         if let Some(tex) = find(&parts, 0x06) {
             if let Some(t) = find(&children(r, tex.body, tex.end), 0x02) {
-                m.texture = c_string(r, t.body, t.end).to_ascii_lowercase();
+                m.spelling = c_string(r, t.body, t.end);
+                m.texture = m.spelling.to_ascii_lowercase();
             }
         }
         out.push(m);

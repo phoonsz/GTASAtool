@@ -103,7 +103,8 @@ pub(super) fn record_span(p: &PlatformInfo, i: usize) -> Result<u64> {
     Ok(next - off as u64)
 }
 
-pub(super) fn decode_record(p: &PlatformInfo, original_index: usize, name: &str) -> Result<ImageRGBA> {
+/// The record's header, size and first-mip payload (RLE undone), before any pixel decoding.
+pub(super) fn read_first_mip(p: &PlatformInfo, original_index: usize, name: &str) -> Result<(RecordHeader, u32, u32, Vec<u8>)> {
     let h = read_header(p, original_index)?;
     let off = p.offsets[original_index] as u64;
     let w = u32::from(h.width);
@@ -147,6 +148,12 @@ pub(super) fn decode_record(p: &PlatformInfo, original_index: usize, name: &str)
     }
     encoded.truncate(first_mip);
 
+    Ok((h, w, hh, encoded))
+}
+
+pub(super) fn decode_record(p: &PlatformInfo, original_index: usize, name: &str) -> Result<ImageRGBA> {
+    let (h, w, hh, mut encoded) = read_first_mip(p, original_index, name)?;
+    let unsupported = || format!("Preview decoder does not support encoding {}", encoding_name(h.encoding));
     // Xbox 360 texel data is stored with every 16-bit word byte-swapped. RGBA8888 is unverified and not swapped.
     let xbox = p.is_xbox360() && h.encoding != ENC_RGBA8888;
     if xbox {

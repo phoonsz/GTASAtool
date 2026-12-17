@@ -25,6 +25,7 @@ GTASAtool img add      ARCHIVE.img OUT.img FILE... [--target pc|mobile|ps2]
 GTASAtool img remove   ARCHIVE.img OUT.img NAME...
 GTASAtool img rebuild  ARCHIVE.img OUT.img [--force]
 GTASAtool img create   OUT.img FILE|FOLDER... --target pc|mobile [--skinned keep|native] [--force]
+GTASAtool img mods-img FOLDER OUT.img --game USRDIR [--new] [--force]   PS3 mods/MODS.IMG (patch modsimg): each file replaces the same-named entry in any game .img
 GTASAtool rw check     FILE.dff|FILE.txd     renderware chunk-tree check
 GTASAtool rw info      FILE.dff              mobile native geometry: attributes, vertex buffer, position range
 GTASAtool dff convert  IN.dff OUT.dff pc|mobile
@@ -32,7 +33,11 @@ GTASAtool dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]   the TXD the
 GTASAtool dat info     FILE.dat                                text .dat: data lines and sections
 GTASAtool dat export   FILE.dat OUT.csv                        one csv row per data line
 GTASAtool game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl]   PC/PS2 files into a PS3 game
+GTASAtool col check|convert FILE.col [OUT.col pc|mobile|ps2]   collision blocks checked; COL3 -> COL2 for the PS2
+GTASAtool ipl check|convert FILE.ipl [OUT.ipl] [--from-ide DIR --to-ide DIR]   placements renumbered by model name
+GTASAtool img import-check TARGET.img SOURCE.img|FOLDER   what the GUI bulk replace would block
 GTASAtool game minfo   USRDIR [--dry-run] [--always]   mods/models/MINFO.BIN for the game plus its mods folder
+GTASAtool game cinfo   USRDIR OUT.BIN [--compare ORIG.BIN] [--no-mods]   models/CINFO.BIN computed from the game's IDE/IPL/COL (original reproduced byte for byte)
 GTASAtool game limits  USRDIR [--mapcache]   game + mods against the PS3 tables, and placed models with no collision
 GTASAtool game build   USRDIR LIST OUT [--mapcache]   a mods folder made from scratch from a list of mods
 GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...               change the texture names a model asks for

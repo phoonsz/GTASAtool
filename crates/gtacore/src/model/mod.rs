@@ -6,3 +6,4 @@ pub mod ps2_write;
 pub mod rename;
 pub mod colmesh;
 pub mod colconv;
+pub mod colfile;

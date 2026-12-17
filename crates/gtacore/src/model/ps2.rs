@@ -95,7 +95,7 @@ fn unpack(batch: &mut Batch, vif: u32, data: &[u8], prelit: bool, skinned: bool)
     let num = if num == 0 { 256 } else { num };
     let elements = |size: usize| -> Result<std::slice::ChunksExact<'_, u8>> { Ok(get(data, 0, num * size)?.chunks_exact(size)) };
     let key = (cmd, imm);
-    let pos_scale = if prelit { 128.0 } else { 1024.0 };
+    let pos_scale = if prelit { 128.0 } else { 1024.0 }; // `prelit` here = the split's 1/128 grid (see material_grid_128)
     match key {
         (0x68 | 0x69 | 0x6C | 0x6D, 0x8000) => {
             let size = match cmd {
@@ -261,6 +261,50 @@ struct Out {
     tris: usize,
 }
 
+/// Per material of the list: are 16 bit positions on the 1/128 grid? The material's vertex program id (plugin 0x1F,
+/// 0x53F200xx) decides it, not the geometry's prelit flag: the lit programs 0x85/0x87/0x89/0x8B use 1/1024, the
+/// prelit ones (0x80/0x81/0x83/0x8F) 1/128 even on geometry without prelit colours (cylinder.dff and hoop.dff, the
+/// 3D markers, are 0x81 without prelit: read at 1/1024 they came out 8 times too small, DECISIONS 122).
+/// No id or another id (float geometry, 0x84 vehicles, 0xB0): the prelit flag, as before.
+fn material_grid_128(d: &[u8], begin: usize, end: usize, prelit: bool) -> Vec<bool> {
+    let kids = children(d, begin, end);
+    let uniq: Vec<Option<bool>> = kids
+        .iter()
+        .filter(|k| k.0 == 0x07)
+        .map(|k| {
+            let mut o = k.2;
+            while o + 4 <= k.3 {
+                let v = crate::rd32(d, o);
+                if v & 0xFFFF_FF00 == 0x53F2_0000 {
+                    // only the ids checked against the PS3 models; others (0x84 vehicles, 0xB0) keep the old rule
+                    return match v & 0xFF {
+                        0x80 | 0x81 | 0x83 | 0x8F => Some(true),
+                        0x85 | 0x87 | 0x89 | 0x8B => Some(false),
+                        _ => None,
+                    };
+                }
+                o += 4;
+            }
+            None
+        })
+        .collect();
+    let Some(st) = find(&kids, 0x01) else { return Vec::new() };
+    let n = crate::rd32(d, st.1) as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut next = 0;
+    for i in 0..n.min(4096) {
+        let r = crate::rd32(d, st.1 + 4 + 4 * i) as i32;
+        let g = if r < 0 {
+            next += 1;
+            uniq.get(next - 1).copied().flatten()
+        } else {
+            out.get(r as usize).copied()
+        };
+        out.push(g.unwrap_or(prelit));
+    }
+    out
+}
+
 fn geometry(d: &[u8], body: usize, end: usize) -> Result<Out> {
     let kids = children(d, body, end);
     let st = find(&kids, 0x01).ok_or("geometry has no struct")?;
@@ -277,6 +321,7 @@ fn geometry(d: &[u8], body: usize, end: usize) -> Result<Out> {
     let strips = u32_at(d, strip_mesh.1)? == 1;
     let splits = u32_at(d, strip_mesh.1 + 4)? as usize;
     let prelit = flags & 0x08 != 0;
+    let grid128 = material_grid_128(d, materials.1, materials.2, prelit);
     let mut sets = ((flags >> 16) & 0xFF) as usize;
     if sets == 0 {
         sets = if flags & 0x80 != 0 { 2 } else { usize::from(flags & 0x04 != 0) };
@@ -294,7 +339,8 @@ fn geometry(d: &[u8], body: usize, end: usize) -> Result<Out> {
         let material = u32_at(d, strip_mesh.1 + 12 + 8 * split + 4)?;
         let data = get(d, p + 8, size)?;
         p += 8 + size;
-        for batch in read_split(data, prelit, find(&plugins, 0x116).is_some())? {
+        let split_grid128 = grid128.get(material as usize).copied().unwrap_or(prelit);
+        for batch in read_split(data, split_grid128, find(&plugins, 0x116).is_some())? {
             let ids: Vec<u32> = batch
                 .verts
                 .iter()
@@ -324,8 +370,14 @@ fn geometry(d: &[u8], body: usize, end: usize) -> Result<Out> {
     }
 
     let skin = find(&plugins, 0x116);
-    let normals = flags & 0x10 != 0;
+    // The flag alone does not mean the data has normals: the building pipelines keep the flag and send none (PS2
+    // triad_main, 0x1001E). A PC/mobile geometry flagged with all-zero normals is lit with them on the PS3 and
+    // comes out black or missing (DECISIONS 124), so the flag goes with the data.
+    let normals = flags & 0x10 != 0 && verts.iter().any(|v| v.normal != [0.0; 3]);
     let mut out_flags = (flags & 0x76) | 0x02 | ((sets as u32) << 16);
+    if !normals {
+        out_flags &= !0x10;
+    }
     if sets == 2 {
         out_flags = (out_flags & !0x04) | 0x80;
     }
