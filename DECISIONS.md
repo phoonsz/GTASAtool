@@ -1095,3 +1095,15 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
   normals (0x1001F) and the PS3 lights them; with zero normals the lighting is broken.
 - The PS2 building pipelines do not use normals (prelit colours only), so the literal port is a geometry with no
   normals: `ps2_to_pc` now sets the normals flag only when some vertex has a decoded normal.
+
+## 125. PS2 building atomics get the PC/mobile building pipeline plugin (2026-12-17)
+- The PS2 picks a map atomic's pipeline from its Right To Render plugin (0x1F: 0x131, id); ids 0x53F20080/82/8C/8E/90
+  are CCustomBuildingPipeline, the odd ones the day/night pipeline (PS2 EE 0x4c03f0 / 0x4c0480).
+- The PC and mobile games read only their pipeline plugin 0x253F2F3 (0x53F2009C building, 0x53F20098 day/night), or
+  pick day/night when the geometry has night colours (Android CustomBuildingRenderer::IsCBPCPipelineAttached).
+- So converted PS2 buildings without night colours (Caligula's casino floor, mafcasmain1-4 in gta_int.img; 195
+  atomics in gta_int, 416 in gta3) were drawn by the generic pipeline: no ambient term, the floor in two tones. The
+  PS3's own files carry 0x253F2F3 = 0x53F2009C on such models.
+- `ps2_to_pc` now adds 0x253F2F3 = 0x53F2009C to an atomic whose RtR id is a PS2 building id and that has no pipeline
+  plugin; the RtR chunk is kept. Odd (day/night) ids are left alone. Confirmed in RPCS3 by the owner (casino floor).
+- Tested: `a_ps2_building_atomic_gets_the_pc_building_pipeline` (tests/ps2.rs); mafcasmain2 PS2 -> PC -> mobile keeps it.

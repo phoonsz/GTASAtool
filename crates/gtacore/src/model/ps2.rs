@@ -478,6 +478,38 @@ pub struct Converted {
     pub triangles: usize,
 }
 
+/// PS2 ids of CCustomBuildingPipeline in an atomic's Right To Render plugin (0x1F: 0x131, id); PS2 EE 0x4c03f0.
+const PS2_BUILDING_PIPES: [u32; 5] = [0x53F20080, 0x53F20082, 0x53F2008C, 0x53F2008E, 0x53F20090];
+/// The PC and mobile games' pipeline plugin and their CCustomBuildingPipeline id (DECISIONS 125).
+const PIPELINE_PLUGIN: u32 = 0x253F2F3;
+const BUILDING_PIPE: u32 = 0x53F2009C;
+
+/// The atomic body with the PC/mobile building pipeline plugin added, when the PS2 draws it with its building
+/// pipeline and the atomic has no pipeline plugin yet (DECISIONS 125). None: keep the atomic as it is.
+fn building_pipeline(d: &[u8], body: usize, end: usize) -> Option<Vec<u8>> {
+    let kids = children(d, body, end);
+    let (_, ext_body, ext_end) = find(&kids, 0x03)?;
+    let ext = children(d, ext_body, ext_end);
+    if find(&ext, PIPELINE_PLUGIN).is_some() {
+        return None;
+    }
+    let (_, rtr, rtr_end) = find(&ext, 0x1F)?;
+    if rtr_end - rtr < 8 || u32_at(d, rtr).ok()? != 0x131 || !PS2_BUILDING_PIPES.contains(&u32_at(d, rtr + 4).ok()?) {
+        return None;
+    }
+    let mut new_ext = d[ext_body..ext_end].to_vec();
+    chunk(&mut new_ext, PIPELINE_PLUGIN, &BUILDING_PIPE.to_le_bytes());
+    let mut out = Vec::new();
+    for (kind, start, _, e) in kids {
+        if kind == 0x03 {
+            chunk(&mut out, 0x03, &new_ext);
+        } else {
+            out.extend_from_slice(&d[start..e]);
+        }
+    }
+    Some(out)
+}
+
 /// Rewrites every geometry of every clump; chunks outside them (including a leading UV animation dictionary) are kept.
 pub fn ps2_to_pc(d: &[u8]) -> Result<Converted> {
     if !is_ps2_native(d) {
@@ -497,6 +529,13 @@ pub fn ps2_to_pc(d: &[u8]) -> Result<Converted> {
             if kind == 0x03 {
                 // A vehicle's collision is a COL1 body here; the other versions read a COL3 block.
                 chunk(&mut clump, 0x03, &super::colconv::fix_extension(&d[body..end]));
+                continue;
+            }
+            if kind == 0x14 {
+                match building_pipeline(d, body, end) {
+                    Some(atomic) => chunk(&mut clump, 0x14, &atomic),
+                    None => clump.extend_from_slice(&d[start..end]),
+                }
                 continue;
             }
             if kind != 0x1A {

@@ -85,3 +85,65 @@ fn replaces_a_ps2_texture_with_a_16_bit_palette() {
     editor.replace(0, &image).unwrap();
     assert_eq!(txd::read(&editor.write()).unwrap().textures[0].image, image);
 }
+
+// One PS2 geometry (the strip of the test above) in a clump with the given atomics.
+fn ps2_clump_with(atomics: &[Vec<u8>]) -> Vec<u8> {
+    let mut split = words(&[0x3000_0004 - 2, 2, 0, 0x6D04_8000]);
+    split.extend(words(&[0x6000_0001, 0, 0, 0]));
+    split.extend(words(&[0x0400_0003, 0x1500_0000, 0, 0]));
+    for p in [[0i16, 0, 0, 0], [1024, 0, 0, 0], [0, 1024, 0, 0], [30000, 30000, 30000, 0]] {
+        split.extend(p.iter().flat_map(|c| c.to_le_bytes()));
+    }
+    split[4..8].copy_from_slice(&3u32.to_le_bytes());
+    let mut native = words(&[4, split.len() as u32, 0]);
+    native.extend(&split);
+    let ext = [chunk(0x50E, &words(&[1, 1, 3, 3, 0])), chunk(0x510, &chunk(1, &native))].concat();
+    let mut st = words(&[0x0100_0003, 1, 3, 1]);
+    st.extend([0; 24]);
+    let geo = [chunk(1, &st), chunk(8, &chunk(1, &words(&[0]))), chunk(3, &ext)].concat();
+    let list = [chunk(1, &words(&[1])), chunk(0x0F, &geo)].concat();
+    let mut body = [chunk(1, &words(&[atomics.len() as u32, 0, 0])), chunk(0x1A, &list)].concat();
+    for a in atomics {
+        body.extend(a);
+    }
+    chunk(0x10, &body)
+}
+fn atomic_with_rtr(pipe: u32) -> Vec<u8> {
+    let ext = chunk(0x1F, &words(&[0x131, pipe]));
+    chunk(0x14, &[chunk(1, &words(&[0, 0, 5, 0])), chunk(3, &ext)].concat())
+}
+// The extension body of each atomic in a converted clump.
+fn atomic_extensions(d: &[u8]) -> Vec<Vec<u8>> {
+    let rd = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) as usize;
+    let (mut out, mut p, end) = (Vec::new(), 12, 12 + rd(4));
+    while p + 12 <= end {
+        let (t, s) = (rd(p), rd(p + 4));
+        if t == 0x14 {
+            let ext = p + 12 + 12 + rd(p + 16);
+            assert_eq!(rd(ext), 3);
+            out.push(d[ext + 12..ext + 12 + rd(ext + 4)].to_vec());
+        }
+        p += 12 + s;
+    }
+    out
+}
+
+#[test]
+fn a_ps2_building_atomic_gets_the_pc_building_pipeline() {
+    // DECISIONS 125: RtR 0x131/0x53F20080 (PS2 CCustomBuildingPipeline) -> pipeline plugin 0x253F2F3 = 0x53F2009C;
+    // the day/night id 0x53F20081 is left alone (night colours pick that pipeline).
+    let dff = ps2_clump_with(&[atomic_with_rtr(0x53F20080), atomic_with_rtr(0x53F20081)]);
+    let c = ps2::ps2_to_pc(&dff).unwrap();
+    let exts = atomic_extensions(&c.data);
+    assert_eq!(exts.len(), 2);
+    let rtr = chunk(0x1F, &words(&[0x131, 0x53F20080]));
+    assert_eq!(exts[0], [rtr, chunk(0x253F2F3, &words(&[0x53F2009C]))].concat());
+    assert_eq!(exts[1], chunk(0x1F, &words(&[0x131, 0x53F20081])));
+    // Converting the result's twin again changes nothing: the plugin is only added once.
+    let again = ps2::ps2_to_pc(&ps2_clump_with(&[chunk(
+        0x14,
+        &[chunk(1, &words(&[0, 0, 5, 0])), chunk(3, &exts[0])].concat(),
+    )]))
+    .unwrap();
+    assert_eq!(atomic_extensions(&again.data)[0], exts[0]);
+}
