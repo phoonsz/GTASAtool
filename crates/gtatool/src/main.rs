@@ -110,6 +110,7 @@ pub struct Options {
 const USAGE: &str = "\
 usage: GTASAtool <command> ...   (details in README.md)
   detect FILE                                   what kind of file it is, and whether it passes checks
+  --version                                     GTASAtool 1.4.1 and later
   img info     ARCHIVE.img                      which game version the archive is made for
   img list     ARCHIVE.img
   img validate ARCHIVE.img
@@ -192,6 +193,10 @@ fn run(args: Vec<String>) -> Result<u8> {
         print!("{USAGE}");
         return Ok(2);
     };
+    if command == "--version" {
+        println!("GTASAtool {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
     let mut words = tail.iter();
     while let Some(a) = words.next() {
         let mut value = || words.next().cloned().ok_or_else(|| format!("{a} needs a value"));

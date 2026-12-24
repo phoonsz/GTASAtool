@@ -1,12 +1,12 @@
 //! `img prelit`: the PS2 vertex colours (day and night) put into the PS3 (mobile) map models (DECISIONS 127).
 //!
-//! The PS2 cuts its models into strips, so its vertices are not those of the PS3: each PS3 vertex takes the colour of the
-//! PS2 vertex of the same geometry at the same place (within 1/64 unit) with the nearest UV; a vertex with none that near
-//! takes the nearest PS2 vertex of that geometry. A model is left as it is when it is missing on the PS2, has another
-//! number of geometries, or one side has no colours.
+//! The PS2 cuts its models into strips, so its vertices are not those of the PS3, but the triangles are the same: each PS3
+//! vertex takes the colour the PS2 has at that corner of the same triangle (same material, same three places within 1/64
+//! unit; DECISIONS 128). Only a vertex whose triangles the PS2 does not have falls back on the place alone: the PS2 vertex
+//! of the geometry there with the nearest UV, else the nearest one. A model is left as it is when it is missing on the
+//! PS2, has another number of geometries, or one side has no colours.
 //!
-//! The same work as SA_Patcher's prelit_ps2.py, value for value: the distances are added the way Python adds them
-//! (`python_sum`), because equal distances decide which vertex wins.
+//! The fallback adds its distances the way Python does (`python_sum`): it was checked against SA_Patcher's prelit_ps2.py.
 use crate::archive::img::{self, Archive, SECTOR};
 use crate::model::convert::{self, PrepareOptions, Target};
 use crate::{par, Result};
@@ -69,11 +69,48 @@ fn geometries(d: &[u8]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Material and the three vertices.
+type Triangle = (u32, [usize; 3]);
+
 struct Mobile {
+    triangles: Vec<Triangle>,
     positions: Vec<[f64; 3]>,
     uvs: Vec<[f64; 2]>,
     /// Where the RGB bytes of the day (attribute 3) and night (6) colours are.
     spots: [Option<Vec<usize>>; 2],
+}
+
+/// The triangles of the bin mesh chunk at `at` (16 bit indices in a mobile file, 32 bit in a PC one). Those that name a
+/// vertex the geometry does not have are left out.
+fn bin_mesh(d: &[u8], at: usize, size: usize, vertices: usize) -> Read<Vec<Triangle>> {
+    let b = at + 12;
+    let (strip, meshes, total) = (u32_at(d, b)? & 1 != 0, u32_at(d, b + 4)? as usize, u32_at(d, b + 8)? as usize);
+    let wide = size as u64 >= 12 + 8 * meshes as u64 + 4 * total as u64;
+    let mut a = b + 12;
+    let mut out = Vec::new();
+    for _ in 0..meshes {
+        let (count, material) = (u32_at(d, a)? as usize, u32_at(d, a + 4)?);
+        a += 8;
+        let bytes = count.checked_mul(if wide { 4 } else { 2 }).ok_or(Short)?;
+        let raw = d.get(a..a.checked_add(bytes).ok_or(Short)?).ok_or(Short)?;
+        a += bytes;
+        let index: Vec<usize> = if wide {
+            raw.chunks_exact(4).map(|c| crate::rd32(c, 0) as usize).collect()
+        } else {
+            raw.chunks_exact(2).map(|c| usize::from(u16::from_le_bytes([c[0], c[1]]))).collect()
+        };
+        let mut add = |t: &[usize]| {
+            if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] && t.iter().all(|&v| v < vertices) {
+                out.push((material, [t[0], t[1], t[2]]));
+            }
+        };
+        if strip {
+            index.windows(3).for_each(&mut add);
+        } else {
+            index.chunks_exact(3).for_each(&mut add);
+        }
+    }
+    Ok(out)
 }
 
 /// None: a geometry without a readable vertex buffer.
@@ -85,9 +122,13 @@ fn mobile(d: &[u8]) -> Read<Vec<Option<Mobile>>> {
             u32_at(d, g + 28)?;
             let vertices = u32_at(d, g + 32)? as usize;
             let mut attributes: HashMap<u32, (u32, usize, usize)> = HashMap::new();
+            let mut triangles = Vec::new();
             // The declared sizes of mobile files are not trusted: every chunk may run to the end of the file.
             for (t, at, _) in chunks(d, g + 12, d.len()) {
                 if t == 0x03 {
+                    if let Some((_, at, size)) = chunks(d, at + 12, d.len()).find(|c| c.0 == 0x50E) {
+                        triangles = bin_mesh(d, at, size, vertices).unwrap_or_default();
+                    }
                     if let Some((_, at, _)) = chunks(d, at + 12, d.len()).find(|c| c.0 == 0x510) {
                         let b = at + 12;
                         let n = u32_at(d, b)? as usize;
@@ -120,12 +161,13 @@ fn mobile(d: &[u8]) -> Read<Vec<Option<Mobile>>> {
                 let &(kind, at, stride) = attributes.get(&id)?;
                 (kind == 2).then(|| (0..vertices).map(|v| at + v * stride).collect())
             });
-            Ok(Some(Mobile { positions, uvs, spots }))
+            Ok(Some(Mobile { triangles, positions, uvs, spots }))
         })
         .collect()
 }
 
 struct Pc {
+    triangles: Vec<Triangle>,
     positions: Vec<[f64; 3]>,
     uvs: Vec<[f64; 2]>,
     colours: [Option<Vec<[u8; 3]>>; 2],
@@ -151,7 +193,14 @@ fn pc(d: &[u8]) -> Read<Vec<Pc>> {
                 n => n as usize,
             };
             let uvs = if sets > 0 { (0..vertices).map(|v| f32s::<2>(d, a + 8 * v)).collect::<Read<_>>()? } else { Vec::new() };
-            a += 8 * vertices * sets + 8 * triangles + 24;
+            a += 8 * vertices * sets;
+            let half = |at: usize| d.get(at..at + 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]]))).ok_or(Short);
+            let corners = (0..triangles)
+                .map(|i| a + 8 * i)
+                .map(|t| Ok((half(t + 4)? as u32, [half(t + 2)?, half(t)?, half(t + 6)?])))
+                .collect::<Read<Vec<Triangle>>>()?;
+            let corners = corners.into_iter().filter(|(_, t)| t.iter().all(|&v| v < vertices)).collect();
+            a += 8 * triangles + 24;
             let positions = (0..vertices).map(|v| f32s::<3>(d, a + 12 * v)).collect::<Read<_>>()?;
             let mut night = None;
             for (_, at, s) in chunks(d, g + 12, g + 12 + size).filter(|c| c.0 == 0x03) {
@@ -159,7 +208,7 @@ fn pc(d: &[u8]) -> Read<Vec<Pc>> {
                     night = Some((0..vertices).map(|v| rgb(at + 16 + 4 * v)).collect::<Read<_>>()?);
                 }
             }
-            Ok(Pc { positions, uvs, colours: [day, night] })
+            Ok(Pc { triangles: corners, positions, uvs, colours: [day, night] })
         })
         .collect()
 }
@@ -180,56 +229,119 @@ fn python_sum(values: impl IntoIterator<Item = f64>) -> f64 {
     }
 }
 
-/// For each PS3 vertex the index of its PS2 vertex.
-fn nearest(m: &Mobile, p: &Pc, counts: &mut Counts) -> Result<Vec<usize>> {
-    let cell = |q: &[f64; 3]| -> Result<[i64; 3]> {
-        if !q.iter().all(|x| x.is_finite()) {
-            return Err("a vertex position is not a number".into());
+fn cell(q: &[f64; 3]) -> Result<[i64; 3]> {
+    if !q.iter().all(|x| x.is_finite()) {
+        return Err("a vertex position is not a number".into());
+    }
+    Ok(q.map(|x| (x * 64.0).round_ties_even() as i64))
+}
+
+/// The cells around `k`, itself included, in a fixed order.
+fn around(k: [i64; 3]) -> impl Iterator<Item = [i64; 3]> {
+    (0..27).map(move |i| [k[0] + i / 9 - 1, k[1] + i / 3 % 3 - 1, k[2] + i % 3 - 1])
+}
+
+fn distance(m: &Mobile, i: usize, p: &Pc, j: usize) -> f64 {
+    let square = |x: f64| x * x;
+    let c = python_sum((0..3).map(|t| square(m.positions[i][t] - p.positions[j][t])));
+    if m.uvs.is_empty() || p.uvs.is_empty() {
+        c
+    } else {
+        c + python_sum((0..2).map(|t| square(m.uvs[i][t] - p.uvs[j][t])))
+    }
+}
+
+/// For each PS3 vertex the PS2 vertex at the same corner of the same triangle; None where the PS2 has no such triangle.
+/// Of several, the one most of the vertex's triangles have, then the nearest UV.
+fn by_triangle(m: &Mobile, p: &Pc) -> Result<Vec<Option<usize>>> {
+    // PS2 vertices at exactly one place share a number.
+    let mut numbers: HashMap<[u64; 3], usize> = HashMap::new();
+    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    let mut place = Vec::with_capacity(p.positions.len());
+    for q in &p.positions {
+        let new = numbers.len();
+        let n = *numbers.entry(q.map(|x| (x + 0.0).to_bits())).or_insert(new);
+        if n == new {
+            grid.entry(cell(q)?).or_default().push(n);
         }
-        Ok(q.map(|x| (x * 64.0).round_ties_even() as i64))
+        place.push(n);
+    }
+    let mut near: Vec<Vec<usize>> = Vec::with_capacity(m.positions.len());
+    for q in &m.positions {
+        near.push(around(cell(q)?).filter_map(|k| grid.get(&k)).flatten().copied().collect());
+    }
+    let sorted = |mut t: [usize; 3]| {
+        t.sort_unstable();
+        t
     };
+    let mut there: HashMap<(u32, [usize; 3]), Vec<[usize; 3]>> = HashMap::new();
+    for &(material, t) in &p.triangles {
+        there.entry((material, sorted(t.map(|v| place[v])))).or_default().push(t);
+    }
+    let mut found: Vec<BTreeMap<usize, usize>> = vec![BTreeMap::new(); m.positions.len()];
+    for &(material, t) in &m.triangles {
+        for &a in &near[t[0]] {
+            for &b in &near[t[1]] {
+                for &c in &near[t[2]] {
+                    for corners in there.get(&(material, sorted([a, b, c]))).into_iter().flatten() {
+                        for (&v, at) in t.iter().zip([a, b, c]) {
+                            for &j in corners.iter().filter(|&&j| place[j] == at) {
+                                *found[v].entry(j).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let best = |(i, f): (usize, &BTreeMap<usize, usize>)| {
+        f.iter()
+            .map(|(&j, &n)| (j, n, distance(m, i, p, j)))
+            .min_by(|x, y| y.1.cmp(&x.1).then(x.2.total_cmp(&y.2)))
+            .map(|x| x.0)
+    };
+    Ok(found.iter().enumerate().map(best).collect())
+}
+
+/// For each PS3 vertex the index of its PS2 vertex.
+fn matching(m: &Mobile, p: &Pc, counts: &mut Counts) -> Result<Vec<usize>> {
+    let corners = by_triangle(m, p)?;
+    let rest: Vec<usize> = (0..corners.len()).filter(|&i| corners[i].is_none()).collect();
+    counts.add("vertices matched by triangle", corners.len() - rest.len());
+    let mut out: Vec<usize> = corners.iter().map(|c| c.unwrap_or(0)).collect();
+    for (&i, j) in rest.iter().zip(nearest(m, p, &rest, counts)?) {
+        out[i] = j;
+    }
+    Ok(out)
+}
+
+/// For the PS3 vertices `which` the PS2 vertex by place and UV alone.
+fn nearest(m: &Mobile, p: &Pc, which: &[usize], counts: &mut Counts) -> Result<Vec<usize>> {
     let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::with_capacity(p.positions.len());
     for (j, q) in p.positions.iter().enumerate() {
         grid.entry(cell(q)?).or_default().push(j);
     }
-    let both = !m.uvs.is_empty() && !p.uvs.is_empty();
-    let (mut out, mut near) = (Vec::with_capacity(m.positions.len()), 0);
+    let (mut out, mut near) = (Vec::with_capacity(which.len()), 0);
     let mut candidates: Vec<usize> = Vec::new();
-    for (i, q) in m.positions.iter().enumerate() {
-        let k = cell(q)?;
+    for &i in which {
         candidates.clear();
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    candidates.extend(grid.get(&[k[0] + dx, k[1] + dy, k[2] + dz]).into_iter().flatten());
-                }
-            }
-        }
+        candidates.extend(around(cell(&m.positions[i])?).filter_map(|k| grid.get(&k)).flatten());
         if candidates.is_empty() {
             candidates.extend(0..p.positions.len());
         } else {
             near += 1;
         }
-        let square = |x: f64| x * x;
-        let cost = |j: usize| {
-            let c = python_sum((0..3).map(|t| square(q[t] - p.positions[j][t])));
-            if both {
-                c + python_sum((0..2).map(|t| square(m.uvs[i][t] - p.uvs[j][t])))
-            } else {
-                c
-            }
-        };
-        let mut best = (candidates[0], cost(candidates[0]));
+        let mut best = (candidates[0], distance(m, i, p, candidates[0]));
         for &j in &candidates[1..] {
-            let c = cost(j);
+            let c = distance(m, i, p, j);
             if c < best.1 {
                 best = (j, c); // the first of equal ones stays
             }
         }
         out.push(best.0);
     }
-    counts.add("vertices matched", near);
-    counts.add("vertices with no PS2 vertex near (nearest taken)", m.positions.len() - near);
+    counts.add("vertices matched by place", near);
+    counts.add("vertices with no PS2 vertex near (nearest taken)", which.len() - near);
     Ok(out)
 }
 
@@ -258,7 +370,7 @@ fn colours(d: &[u8], ps2: &[u8]) -> Result<(Writes, Counts)> {
         if sets.is_empty() {
             continue;
         }
-        let index = nearest(&m, p, &mut counts)?;
+        let index = matching(&m, p, &mut counts)?;
         for (spots, source) in sets {
             for (&at, &j) in spots.iter().zip(&index) {
                 if at + 3 > d.len() {
@@ -336,14 +448,49 @@ mod tests {
 
     #[test]
     fn nearest_place_then_nearest_uv_and_the_first_of_equals() {
-        let m = Mobile { positions: vec![[1.0, 2.0, 3.0], [50.0, 0.0, 0.0]], uvs: vec![[0.5, 0.5], [0.0, 0.0]], spots: [None, None] };
+        let m = Mobile { triangles: vec![], positions: vec![[1.0, 2.0, 3.0], [50.0, 0.0, 0.0]], uvs: vec![[0.5, 0.5], [0.0, 0.0]], spots: [None, None] };
         let p = Pc {
+            triangles: vec![],
             positions: vec![[9.0, 9.0, 9.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.005], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0]],
             uvs: vec![[0.0, 0.0], [0.9, 0.5], [0.5, 0.5], [0.5, 0.501], [0.5, 0.501]],
             colours: [None, None],
         };
         let mut counts = Counts::default();
-        assert_eq!(nearest(&m, &p, &mut counts).unwrap(), [3, 0]);
-        assert_eq!(counts.0["vertices matched"], 1);
+        assert_eq!(matching(&m, &p, &mut counts).unwrap(), [3, 0]);
+        assert_eq!(counts.0["vertices matched by place"], 1);
+    }
+
+    /// A dark wall and a light floor share an edge, at the same places and with the same UVs (DECISIONS 128).
+    #[test]
+    fn a_shared_edge_keeps_the_colour_of_each_surface() {
+        let (a, b, up, out) = ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let uvs = vec![[0.0, 0.0]; 6];
+        // PS2: the wall (0 1 2) first, then the floor (3 4 5). PS3: the floor first, its corners in another order.
+        let p = Pc { triangles: vec![(0, [0, 1, 2]), (0, [3, 4, 5])], positions: vec![a, b, up, a, b, out], uvs: uvs.clone(), colours: [None, None] };
+        let mut m = Mobile { triangles: vec![(0, [2, 0, 1]), (0, [3, 4, 5])], positions: vec![a, b, out, a, b, up], uvs, spots: [None, None] };
+        let mut counts = Counts::default();
+        assert_eq!(matching(&m, &p, &mut counts).unwrap(), [3, 4, 5, 0, 1, 2]);
+        assert_eq!(counts.0["vertices matched by triangle"], 6);
+        // Another material is another triangle: back to the place alone.
+        m.triangles[0].0 = 1;
+        assert_eq!(matching(&m, &p, &mut Counts::default()).unwrap(), [0, 1, 5, 0, 1, 2]);
+    }
+
+    #[test]
+    fn bin_mesh_strips_and_lists() {
+        let chunk = |strip: u32, index: &[u16]| {
+            let mut d = Vec::new();
+            for x in [0x50E, 20 + 2 * index.len() as u32, 0x1803_FFFF, strip, 1, index.len() as u32, index.len() as u32, 7] {
+                d.extend(x.to_le_bytes());
+            }
+            index.iter().for_each(|i| d.extend(i.to_le_bytes()));
+            d
+        };
+        let read = |d: &[u8]| bin_mesh(d, 0, d.len() - 12, 5).ok();
+        // the doubled corner joins two strips; vertex 9 does not exist
+        assert_eq!(read(&chunk(1, &[0, 1, 2, 2, 3, 4, 9])), Some(vec![(7, [0, 1, 2]), (7, [2, 3, 4])]));
+        assert_eq!(read(&chunk(0, &[0, 1, 2, 2, 3, 4])), Some(vec![(7, [0, 1, 2]), (7, [2, 3, 4])]));
+        let short = chunk(1, &[0, 1, 2]);
+        assert_eq!(read(&short[..short.len() - 1]), None);
     }
 }

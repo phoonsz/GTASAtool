@@ -1127,3 +1127,16 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
 - Equal distances decide which vertex wins, so the sums must be Python's: sum() of floats adds up the rounding errors
   since Python 3.12 (Neumaier). `python_sum` does the same. gta3.img (5,381,365 vertices matched) and gta_int.img come out
   byte for byte as from the script.
+
+## 128. `img prelit`: a corner's light comes from its triangle, not from its place alone (2026-12-24)
+- The owner saw a hard-edged dark area on a Los Santos sidewalk with SA_Patcher's "PS2 light on buildings". Where two surfaces
+  meet, the PS2 has several vertices at one place, often with the same UV, each with its own light; the rule of 127 took the first.
+- PS2 and PS3 models have the same triangles and materials (sw_diner1.dff: 2622, farmhouse02.dff: 1534), only the vertices
+  are cut differently. So a PS3 vertex takes the colour of that corner of the same triangle (material + three places within
+  1/64 unit). Of several, the one most of its triangles have, then the nearest UV. Without such a triangle: the rule of 127.
+- Measure: the PS3's light is the PS2's + 18. Colours more than 25 away from that, gta3.img: 375,730 before, 39,348 now of
+  10.6 million; gta_int.img: 150,136 before, 69,936 now of 2.0 million. 99% / 97% of the vertices are matched by triangle.
+- Not one byte other than the colours changes. The rest that is far away was not looked at one by one (vg_mun_xtras3.dff is the largest: 20,025): the PS2 may really have other light there.
+- Seen in the game (RPCS3) by the owner: the sidewalk corner is even. The dark fence in the start alley (laejeffers04.dff,
+  boardgate_law) is the PS2's own light (34 against 206 round the corner); a PS2 picture at 06:48 shows the same.
+- SA_Patcher's prelit_ps2.py had the old rule and is gone; its patch asks for 1.4.1, which is why `--version` exists.

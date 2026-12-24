@@ -16,6 +16,7 @@ GTASAtool grew out of [MobileTexDBEditor](https://github.com/rod1onov98/MobileTe
 
 ```text
 GTASAtool detect  FILE                      what kind of file it is, and whether it passes checks
+GTASAtool --version
 GTASAtool img info     ARCHIVE.img                             which version it is made for (docs/FORMATS.md)
 GTASAtool img list     ARCHIVE.img
 GTASAtool img validate ARCHIVE.img
