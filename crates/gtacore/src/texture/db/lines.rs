@@ -35,6 +35,48 @@ pub(super) fn update_image_line(line: &str, image: &ImageRGBA, source_hash: Opti
     line
 }
 
+/// The levels below `img` down to 1x1, each `shrink_image` of the whole picture. For power-of-two sizes the boxes of a
+/// level are four boxes of the level above it, so their sums are added up instead of read again.
+pub(super) fn mip_chain(img: &ImageRGBA) -> Vec<ImageRGBA> {
+    let (mut w, mut h) = (img.width, img.height);
+    let mut out = Vec::new();
+    let nested = w.is_power_of_two() && h.is_power_of_two() && w <= 4096 && h <= 4096; // sums fit u32
+    let mut sums: Vec<[u32; 4]> = if nested { img.pixels.chunks_exact(4).map(|p| [0, 1, 2, 3].map(|c| u32::from(p[c]))).collect() } else { Vec::new() };
+    while w > 1 || h > 1 {
+        let (above, dx, dy) = (w as usize, if w > 1 { 2 } else { 1 }, if h > 1 { 2 } else { 1 });
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        if !nested {
+            out.push(shrink_image(img, w, h));
+            continue;
+        }
+        let mut next = Vec::with_capacity(w as usize * h as usize);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let mut sum = [0u32; 4];
+                for yy in 0..dy {
+                    for xx in 0..dx {
+                        let s = &sums[(y * dy + yy) * above + x * dx + xx];
+                        for c in 0..4 {
+                            sum[c] += s[c];
+                        }
+                    }
+                }
+                next.push(sum);
+            }
+        }
+        sums = next;
+        let n = img.width / w * (img.height / h);
+        let mut level = ImageRGBA::new(w, h);
+        for (p, s) in level.pixels.chunks_exact_mut(4).zip(&sums) {
+            for c in 0..4 {
+                p[c] = ((u64::from(s[c]) + u64::from(n / 2)) / u64::from(n)) as u8;
+            }
+        }
+        out.push(level);
+    }
+    out
+}
+
 // Box-filters `src` down to w x h (both >= 1). Used for the small mip stored in a .tmb record.
 pub(super) fn shrink_image(src: &ImageRGBA, w: u32, h: u32) -> ImageRGBA {
     let mut out = ImageRGBA::new(w, h);

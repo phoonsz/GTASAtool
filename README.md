@@ -41,6 +41,8 @@ GTASAtool game cinfo   USRDIR OUT.BIN [--compare ORIG.BIN] [--no-mods]   models/
 GTASAtool game limits  USRDIR [--mapcache]   game + mods against the PS3 tables, and placed models with no collision
 GTASAtool game build   USRDIR LIST OUT [--mapcache]   a mods folder made from scratch from a list of mods
 GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...               change the texture names a model asks for
+GTASAtool dff rename-list LIST                                 the same for many models: lines of IN.dff, OUT.dff, OLD=NEW... (tabs)
+GTASAtool img prelit   PS3.img OUT.img PS2.img...              the PS2 vertex colours (day and night) put into the PS3 map models
 GTASAtool dat import   FILE.dat IN.csv OUT.dat                 apply the edited csv (empty line number adds a row, -N deletes)
 GTASAtool texdb compare  DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv   TXD textures against the database
 GTASAtool texdb list     DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]

@@ -15,11 +15,13 @@
 //! GTASAtool img info     ARCHIVE.img          which game version the archive is made for
 //! GTASAtool img mods-img FOLDER OUT.img --game USRDIR [--new] [--force]
 //!                                            PS3 mods/MODS.IMG (patch modsimg): its files replace same-named entries
+//! GTASAtool img prelit   PS3.img OUT.img PS2.img...   the PS2 vertex colours (day, night) put into the PS3 map models
 //! GTASAtool rw check     FILE.dff|FILE.txd     RenderWare chunk-tree check
 //! GTASAtool rw info      FILE.dff              mobile native geometry: attributes, vertex buffer, position range
 //! GTASAtool dff convert  IN.dff OUT.dff pc|mobile   mobile (WDGL) DFF -> PC DFF, or PC DFF -> mobile
 //! GTASAtool txd export   SOURCE.img|SOURCE.txd OUTDIR [TXD...]   PNG per texture (OUTDIR/<txd>/<texture>.png)
 //! GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...   changes the texture names the model asks for
+//! GTASAtool dff rename-list LIST              the same for many: lines of IN.dff, OUT.dff, OLD=NEW... (tabs)
 //! GTASAtool dff batch    SOURCE OUTDIR --target pc|mobile [--skinned keep|native] [NAME...]
 //!                                            every DFF in an IMG (or a folder of .dff) converted into OUTDIR
 //! GTASAtool dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]   the TXD the IDE gives the model and its textures
@@ -118,11 +120,13 @@ usage: GTASAtool <command> ...   (details in README.md)
   img remove   ARCHIVE.img OUT.img NAME...
   img create   OUT.img FILE|FOLDER... --target pc|mobile [--force]
   img mods-img FOLDER OUT.img --game USRDIR [--new] [--force]   PS3 mods/MODS.IMG: replaces same-named entries of every game .img
+  img prelit   PS3.img OUT.img PS2.img...       the PS2 vertex colours (day, night) put into the PS3 map models
   rw check     FILE.dff|FILE.txd
   rw info      FILE.dff
   dff convert  IN.dff OUT.dff pc|mobile
   dff batch    SOURCE.img|FOLDER OUTDIR --target pc|mobile [NAME...]
   dff rename   IN.dff OUT.dff OLD=NEW...        texture names the model asks for
+  dff rename-list LIST                          the same for many: lines of IN.dff, OUT.dff, OLD=NEW... (tabs)
   dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]
   txd export   SOURCE.img|SOURCE.txd OUTDIR [TXD...]
   texdb list       DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]
@@ -253,6 +257,7 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
         ("img", "create") if n >= 3 => return cmd_img::create(p(1), &rest[2..], o),
         ("img", "import-check") if n == 3 => return cmd_img::import_check(p(1), p(2), o),
         ("img", "remove") if n >= 4 => return cmd_img::remove(p(1), p(2), &rest[3..]),
+        ("img", "prelit") if n >= 4 => return cmd_img::prelit(p(1), p(2), &rest[3..]),
         ("img", "mods-img") if n == 3 => return cmd_img::mods_img(p(1), p(2), o),
         ("game", "import") if n >= 3 => return cmd_game::import(p(1), &rest[2..], o.dry_run, o.allow_resize, o.with_ipl, o.whole_map, o.target.prepare.uv2_in_weights),
         ("game", "minfo") if n == 2 => return cmd_game::minfo(p(1), o.dry_run, o.always),
@@ -269,6 +274,7 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
         ("rw", "check") if n == 2 => return cmd_rw::check(p(1)),
         ("rw", "info") if n == 2 => return cmd_rw::info(p(1)),
         ("dff", "rename") if n >= 4 => return cmd_rw::rename(p(1), p(2), &rest[3..]),
+        ("dff", "rename-list") if n == 2 => return cmd_rw::rename_list(p(1)),
         ("dff", "textures") if n == 2 => return cmd_rw::textures(p(1), o),
         ("txd", "export") if n >= 3 => return cmd_rw::txd_export(p(1), p(2), &rest[3..]),
         ("dff", "batch") if n >= 3 => return cmd_rw::batch(p(1), p(2), &rest[3..], &o.target),

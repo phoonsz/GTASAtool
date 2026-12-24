@@ -215,9 +215,9 @@ pub fn check_for_archive(name: &str, data: &[u8], allow_structure_change: bool, 
         }
     }
     if let Some(i) = existing {
-        if l.ends_with(".dff") {
+        if l.ends_with(".dff") && !allow_structure_change {
             let old = rw::check(&archive.entries[i].data);
-            if old.top_level.len() != w.top_level.len() && !allow_structure_change {
+            if old.top_level.len() != w.top_level.len() {
                 problems.push(format!(
                     "top-level chunk count changes from {} to {} (allow structure change to override)",
                     old.top_level.len(),
@@ -282,13 +282,10 @@ pub struct DffBatchItem {
 
 /// Converts every DFF for the target. A failure is reported on its item and does not stop the batch.
 pub fn convert_dff_batch(files: &[(String, Vec<u8>)], target: convert::Target, prepare: &convert::PrepareOptions) -> Vec<DffBatchItem> {
-    files
-        .iter()
-        .map(|(name, bytes)| {
-            let p = convert::prepare_for_target(name, bytes, target, *prepare);
-            DffBatchItem { name: name.clone(), ok: p.ok, action: p.action, error: p.error, warnings: p.warnings, data: p.data }
-        })
-        .collect()
+    crate::par::map(files, |(name, bytes)| {
+        let p = convert::prepare_for_target(name, bytes, target, *prepare);
+        DffBatchItem { name: name.clone(), ok: p.ok, action: p.action, error: p.error, warnings: p.warnings, data: p.data }
+    })
 }
 
 /// One file of an IMG built by build_img_from_files.

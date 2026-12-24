@@ -1107,3 +1107,23 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
 - `ps2_to_pc` now adds 0x253F2F3 = 0x53F2009C to an atomic whose RtR id is a PS2 building id and that has no pipeline
   plugin; the RtR chunk is kept. Odd (day/night) ids are left alone. Confirmed in RPCS3 by the owner (casino floor).
 - Tested: `a_ps2_building_atomic_gets_the_pc_building_pipeline` (tests/ps2.rs); mafcasmain2 PS2 -> PC -> mobile keeps it.
+
+## 126. Work on all threads, results in the order of the input (2026-12-24)
+- Making the mods folder of the PS2 map took 63 s, all on one thread. `par::map` runs a pure function over a list on all
+  threads (std only) and returns the results in order; everything that depends on order (which row a name gets, the
+  notes, the archive layout) still runs on one thread afterwards. Files are the same byte for byte with any number of
+  threads (`GTASATOOL_THREADS=1` to compare).
+- On it: model conversion and TXD reading of an import, DXT encoding, `.tmb` pictures, `dff batch`, `txd export`,
+  `texdb compare`. Work goes in batches of 512, so a game's converted files are never all in memory.
+- Less work for the same bytes: the 16 pixels of a DXT block are compared at once; a block equal to the one before is
+  copied; mip levels of power-of-two pictures add up the sums of the level above (an average of averages would round
+  differently, sums do not); neighbouring untouched DAT records are copied in one read (a 1 MB buffer was cleared for
+  every record); `game build` moves its files into mods.
+- Checked on the PS2 map (75 changed files) and the full SA_Patcher runs with and without it: all files identical to 1.3.0.
+
+## 127. `img prelit`: the PS2 vertex light in the PS3 models, in Rust (2026-12-24)
+- Was SA_Patcher's prelit_ps2.py (4 minutes in Python). Same rule: the PS2 vertex at the same place (1/64 unit) with the
+  nearest UV, else the nearest one of the geometry.
+- Equal distances decide which vertex wins, so the sums must be Python's: sum() of floats adds up the rounding errors
+  since Python 3.12 (Neumaier). `python_sum` does the same. gta3.img (5,381,365 vertices matched) and gta_int.img come out
+  byte for byte as from the script.

@@ -1,0 +1,76 @@
+name: Release
+
+# A tag vX.Y.Z builds the programs from this repository and publishes them with docs/releases/X.Y.Z.md. Run by hand
+# (no tag) it only tests and builds, and keeps the zip as an artifact.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version and notes
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test -s "docs/releases/$V.md"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "v$V"; fi
+          echo "V=$V" >> "$GITHUB_ENV"
+      - name: Rust
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          rustup default 1.99.0
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p out/GTASAtool
+          cp target/release/GTASAtool.exe target/release/GTASAtoolGui.exe LICENSE README.md THIRD-PARTY-NOTICES.md out/GTASAtool/
+          USAGE=$(out/GTASAtool/GTASAtool.exe 2>&1 || true)   # without a command it prints the usage
+          case "$USAGE" in "usage: GTASAtool"*) ;; *) echo "the program does not start"; exit 1 ;; esac
+          cd out
+          7z a -tzip "GTASAtool-$V-windows-x64.zip" GTASAtool
+          cp "../docs/releases/$V.md" notes.md
+          printf '\nSHA-256 of GTASAtool-%s-windows-x64.zip: %s\n' "$V" "$(sha256sum "GTASAtool-$V-windows-x64.zip" | cut -d' ' -f1)" >> notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GTASAtool
+          path: |
+            out/*.zip
+            out/notes.md
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write       # create the release
+      id-token: write       # sign where the zip came from
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: GTASAtool
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "*.zip"
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" *.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "GTASAtool ${TAG#v}" --notes-file notes.md

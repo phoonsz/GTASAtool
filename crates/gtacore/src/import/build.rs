@@ -252,7 +252,7 @@ pub fn build(usrdir: &Path, list: &[ModLine], out: &Path, work: &Path, mapcache:
         }
         let plan = crate::import::ps3::plan_full(&stage, &paths, m.allow_resize, m.with_ipl, m.whole_map, m.new_map, Default::default())?;
         report += &plan.summary();
-        crate::import::ps3::apply(&plan)?;
+        crate::import::ps3::apply_with(&plan, false)?;
         let csv = out.join(format!("build-{}.csv", m.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")));
         std::fs::create_dir_all(out).map_err(|e| fail(out, e))?;
         std::fs::write(&csv, plan.report()).map_err(|e| fail(&csv, e))?;
@@ -271,17 +271,22 @@ pub fn build(usrdir: &Path, list: &[ModLine], out: &Path, work: &Path, mapcache:
             continue;
         }
         let rel = f.strip_prefix(&stage).unwrap_or(&f).to_string_lossy().replace('\\', "/");
-        let new = std::fs::read(&f).map_err(|e| fail(&f, e))?;
-        let mut old = Vec::new();
-        if let Some(mut r) = game.original(&rel.to_ascii_lowercase())? {
-            std::io::Read::read_to_end(&mut r, &mut old).map_err(|e| fail(&f, e))?;
-            if old == new {
-                continue;
+        // Read only when the sizes agree; a changed file moves from the work folder into mods.
+        let size = std::fs::metadata(&f).map_err(|e| fail(&f, e))?.len();
+        if game.original_size(&rel.to_ascii_lowercase()) == Some(size) {
+            let (new, mut old) = (std::fs::read(&f).map_err(|e| fail(&f, e))?, Vec::new());
+            if let Some(mut r) = game.original(&rel.to_ascii_lowercase())? {
+                std::io::Read::read_to_end(&mut r, &mut old).map_err(|e| fail(&f, e))?;
+                if old == new {
+                    continue;
+                }
             }
         }
         let dest = mods.join(&rel);
         std::fs::create_dir_all(dest.parent().unwrap_or(&mods)).map_err(|e| fail(&dest, e))?;
-        std::fs::write(&dest, new).map_err(|e| fail(&dest, e))?;
+        if std::fs::rename(&f, &dest).is_err() {
+            std::fs::copy(&f, &dest).map_err(|e| fail(&dest, e))?;
+        }
         written += 1;
     }
     for (from, rel) in &copies {

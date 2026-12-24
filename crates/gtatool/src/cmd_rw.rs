@@ -4,7 +4,7 @@ use crate::{Options, TargetOptions};
 use gtacore::archive::img::{self, Archive};
 use gtacore::model::{convert, mesh, rw};
 use gtacore::texture::{imageio, lookup, txd};
-use gtacore::{ops, Result};
+use gtacore::{ops, par, Result};
 use std::path::{Path, PathBuf};
 
 pub fn info(file: &Path) -> Result<u8> {
@@ -49,6 +49,11 @@ pub fn info(file: &Path) -> Result<u8> {
 }
 
 pub fn rename(dff: &Path, out: &Path, pairs: &[String]) -> Result<u8> {
+    println!("{}", rename_file(dff, out, pairs)?);
+    Ok(0)
+}
+
+fn rename_file(dff: &Path, out: &Path, pairs: &[String]) -> Result<String> {
     let mut renames = Vec::new();
     for pair in pairs {
         let (old, new) = pair.split_once('=').ok_or_else(|| format!("{pair} is not OLD=NEW"))?;
@@ -59,7 +64,24 @@ pub fn rename(dff: &Path, out: &Path, pairs: &[String]) -> Result<u8> {
     }
     let data = gtacore::model::rename::rename_textures(&read_file(dff)?, &renames)?;
     write_file(out, &data)?;
-    println!("wrote {}: {}", out.display(), mesh::load_dff(&data)?.texture_names().join(", "));
+    Ok(format!("wrote {}: {}", out.display(), mesh::load_dff(&data)?.texture_names().join(", ")))
+}
+
+/// `dff rename` for many models: each line of LIST is IN.dff, OUT.dff and the OLD=NEW pairs, separated by tabs. Prints for
+/// each line, in order, the exit code `dff rename` gives and its message.
+pub fn rename_list(list: &Path) -> Result<u8> {
+    let text = String::from_utf8(read_file(list)?).map_err(|_| format!("{} is not UTF-8", list.display()))?;
+    let lines: Vec<Vec<String>> = text.lines().filter(|l| !l.is_empty()).map(|l| l.split('\t').map(str::to_string).collect()).collect();
+    if let Some(bad) = lines.iter().position(|l| l.len() < 3) {
+        return Err(format!("line {} of the list is not IN, OUT, OLD=NEW...", bad + 1));
+    }
+    let done = par::map(&lines, |l| rename_file(Path::new(&l[0]), Path::new(&l[1]), &l[2..]));
+    for r in done {
+        match r {
+            Ok(message) => println!("0\t{message}"),
+            Err(message) => println!("2\tERROR: {}", message.replace(['\r', '\n'], " ")),
+        }
+    }
     Ok(0)
 }
 
@@ -198,26 +220,43 @@ pub fn txd_export(source: &Path, outdir: &Path, txd_names: &[String]) -> Result<
         }
     }
     let (mut written, mut skipped) = (0, 0);
-    for (name, bytes) in &dicts {
+    // One dictionary: its number of pictures, or why it cannot be read.
+    let export = |name: &str, bytes: &[u8]| -> Result<std::result::Result<usize, String>> {
         let dict = match txd::read(bytes) {
             Ok(d) => d,
-            Err(e) => {
-                println!("SKIPPED {name}.txd: {e}");
-                skipped += 1;
-                continue;
-            }
+            Err(e) => return Ok(Err(e)),
         };
         if !is_safe_name(name) {
             return Err(format!("unsafe dictionary name '{name}'"));
         }
         let folder = outdir.join(name);
         create_dirs(&folder)?;
+        let mut n = 0;
         for t in dict.textures.iter().filter(|t| t.image.valid()) {
             if !is_safe_name(&t.name) {
                 return Err(format!("unsafe texture name '{}' in {name}.txd", t.name));
             }
             imageio::save_png(&folder.join(format!("{}.png", t.name)), &t.image)?;
-            written += 1;
+            n += 1;
+        }
+        Ok(Ok(n))
+    };
+    // Dictionaries of one name write into one folder: those stay on one thread, in their order.
+    let mut folders: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, (name, _)) in dicts.iter().enumerate() {
+        folders.entry(lower(name)).or_default().push(i);
+    }
+    let folders: Vec<Vec<usize>> = folders.into_values().collect();
+    let done = par::map(&folders, |same| same.iter().map(|&i| (i, export(&dicts[i].0, &dicts[i].1))).collect::<Vec<_>>());
+    let mut done: Vec<_> = done.into_iter().flatten().collect();
+    done.sort_by_key(|d| d.0);
+    for (i, result) in done {
+        match result? {
+            Ok(n) => written += n,
+            Err(e) => {
+                println!("SKIPPED {}.txd: {e}", dicts[i].0);
+                skipped += 1;
+            }
         }
     }
     println!("{written} PNG(s) written to {} from {} TXD(s), {skipped} skipped", outdir.display(), dicts.len() - skipped);
@@ -245,7 +284,7 @@ pub fn batch(source: &Path, outdir: &Path, names: &[String], t: &TargetOptions) 
     }
     create_dirs(outdir)?;
     let (mut written, mut failed) = (0, 0);
-    for r in ops::convert_dff_batch(&files, target, &t.prepare) {
+    for r in files.chunks(par::BATCH).flat_map(|b| ops::convert_dff_batch(b, target, &t.prepare)) {
         for w in &r.warnings {
             println!("WARNING {}: {w}", r.name);
         }

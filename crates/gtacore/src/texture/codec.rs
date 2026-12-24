@@ -383,15 +383,25 @@ fn dxt_palette(c0: u16, c1: u16) -> [Color; 4] {
     [p0, p1, p2, p3]
 }
 
-fn dxt_assign(px: &[Color; 16], pal: &[Color; 4]) -> (u32, i64) {
-    let (mut bits, mut total) = (0u32, 0i64);
-    for (n, p) in px.iter().enumerate() {
-        let error = |q: &Color| (0..3).map(|i| (i64::from(p[i]) - i64::from(q[i])).pow(2)).sum::<i64>();
-        let (best, e) = (0..4).map(|k| (k, error(&pal[k]))).min_by_key(|&(_, e)| e).unwrap_or((0, 0));
-        bits |= (best as u32) << (2 * n);
-        total += e;
+// `lanes`: the block's red, green and blue as 16 values each, so that all 16 pixels are compared at once.
+fn dxt_assign(lanes: &[[i16; 16]; 3], pal: &[Color; 4]) -> (u32, i32) {
+    let (mut best, mut index) = ([i32::MAX; 16], [0i32; 16]);
+    for (k, q) in pal.iter().enumerate() {
+        let mut error = [0i32; 16];
+        for (lane, &c) in lanes.iter().zip(q) {
+            for n in 0..16 {
+                let d = i32::from(lane[n] - i16::from(c));
+                error[n] += d * d;
+            }
+        }
+        for n in 0..16 {
+            let less = error[n] < best[n]; // the first of equal ones stays
+            index[n] = if less { k as i32 } else { index[n] };
+            best[n] = if less { error[n] } else { best[n] };
+        }
     }
-    (bits, total)
+    let bits = index.iter().enumerate().fold(0u32, |bits, (n, &k)| bits | (k as u32) << (2 * n));
+    (bits, best.iter().sum())
 }
 
 // Endpoints that keep c0 > c1 (the decoders expect 4-colour mode), with the two values never equal.
@@ -457,8 +467,6 @@ fn encode_colour_block(px: &[Color; 16]) -> (u16, u16, u32) {
             lo = i;
         }
     }
-    let mut starts = vec![(pack565(px[hi]), pack565(px[lo]))];
-
     let mut mean = [0f32; 3];
     for p in px {
         for c in 0..3 {
@@ -494,13 +502,14 @@ fn encode_colour_block(px: &[Color; 16]) -> (u16, u16, u32) {
         tmax = tmax.max(proj(p));
     }
     let end = |t: f32| pack565_f([0, 1, 2].map(|c| mean[c] + axis[c] * t));
-    starts.push((end(tmax), end(tmin)));
+    let starts = [(pack565(px[hi]), pack565(px[lo])), (end(tmax), end(tmin))];
 
-    let mut best: Option<(i64, u16, u16, u32)> = None;
+    let lanes = [0, 1, 2].map(|c| px.map(|p| i16::from(p[c])));
+    let mut best: Option<(i32, u16, u16, u32)> = None;
     for (s0, s1) in starts {
         let (mut c0, mut c1) = dxt_order(s0, s1);
         for _ in 0..4 {
-            let (bits, err) = dxt_assign(px, &dxt_palette(c0, c1));
+            let (bits, err) = dxt_assign(&lanes, &dxt_palette(c0, c1));
             if best.is_none_or(|b| err < b.0) {
                 best = Some((err, c0, c1, bits));
             }
@@ -522,16 +531,19 @@ fn encode_colour_block(px: &[Color; 16]) -> (u16, u16, u32) {
 // Alpha block for DXT5: 2 endpoints + 16 3-bit indices (48 bits, little-endian). Two layouts are tried: a0 > a1 with
 // six steps between them, and a0 <= a1 with four steps plus exact 0 and 255 (better for cut-outs with a soft edge).
 fn encode_alpha_block(px: &[Color; 16]) -> (u8, u8, u64) {
-    let alphas: Vec<i32> = px.iter().map(|p| i32::from(p[3])).collect();
-    let fit = |a0: u8, a1: u8| -> (i64, u64) {
-        let pal = dxt5_alpha_palette(a0, a1);
-        let (mut total, mut bits) = (0i64, 0u64);
-        for (n, &a) in alphas.iter().enumerate() {
-            let (k, e) = (0..8).map(|k| (k, i64::from((a - i32::from(pal[k])).pow(2)))).min_by_key(|&(_, e)| e).unwrap_or((0, 0));
-            total += e;
-            bits |= (k as u64) << (3 * n);
+    let alphas = px.map(|p| i32::from(p[3]));
+    let fit = |a0: u8, a1: u8| -> (i32, u64) {
+        let (mut best, mut index) = ([i32::MAX; 16], [0i32; 16]);
+        for (k, q) in dxt5_alpha_palette(a0, a1).into_iter().enumerate() {
+            for n in 0..16 {
+                let d = alphas[n] - i32::from(q);
+                let less = d * d < best[n]; // the first of equal ones stays
+                index[n] = if less { k as i32 } else { index[n] };
+                best[n] = if less { d * d } else { best[n] };
+            }
         }
-        (total, bits)
+        let bits = index.iter().enumerate().fold(0u64, |bits, (n, &k)| bits | (k as u64) << (3 * n));
+        (best.iter().sum(), bits)
     };
     let (mut high, mut low) = (*alphas.iter().max().unwrap_or(&0), *alphas.iter().min().unwrap_or(&0));
     if high == low {
@@ -546,8 +558,8 @@ fn encode_alpha_block(px: &[Color; 16]) -> (u8, u8, u64) {
         (e, high as u8, low as u8, bits)
     };
     // Second layout: the end values 0 and 255 are free, the endpoints cover the pixels between.
-    let inner: Vec<i32> = alphas.iter().copied().filter(|&a| a != 0 && a != 255).collect();
-    if let (Some(&lo), Some(&hi)) = (inner.iter().min(), inner.iter().max()) {
+    let inner = || alphas.iter().copied().filter(|&a| a != 0 && a != 255);
+    if let (Some(lo), Some(hi)) = (inner().min(), inner().max()) {
         let (a0, a1) = (lo as u8, hi as u8);
         let (e, bits) = fit(a0, a1);
         if e < best.0 {
@@ -561,6 +573,8 @@ fn encode_alpha_block(px: &[Color; 16]) -> (u8, u8, u64) {
 pub fn encode_dxt_level(img: &ImageRGBA, dxt5: bool) -> Vec<u8> {
     let (bw, bh) = (img.width.div_ceil(4), img.height.div_ceil(4));
     let mut out = Vec::with_capacity(bw as usize * bh as usize * if dxt5 { 16 } else { 8 });
+    let size = if dxt5 { 16 } else { 8 };
+    let mut last: Option<[Color; 16]> = None;
     for by in 0..bh {
         for bx in 0..bw {
             let mut px = [[0u8; 4]; 16];
@@ -569,6 +583,11 @@ pub fn encode_dxt_level(img: &ImageRGBA, dxt5: bool) -> Vec<u8> {
                 let y = (by * 4 + n as u32 / 4).min(img.height - 1);
                 p.copy_from_slice(&img.pixels[(y as usize * img.width as usize + x as usize) * 4..][..4]);
             }
+            if last == Some(px) {
+                out.extend_from_within(out.len() - size..); // the same pixels as the block before
+                continue;
+            }
+            last = Some(px);
             if dxt5 {
                 let (a0, a1, bits) = encode_alpha_block(&px);
                 out.extend([a0, a1]);

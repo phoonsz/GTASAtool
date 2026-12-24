@@ -5,6 +5,7 @@ pub mod identify;
 pub mod import;
 pub mod model;
 pub mod ops;
+pub mod par;
 pub mod texture;
 
 /// Every failure is a message for the user, as in the C++ code.

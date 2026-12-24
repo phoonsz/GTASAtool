@@ -66,19 +66,20 @@ pub(super) fn write_tmb(p: &PlatformInfo, out_path: &Path, all: &[TextureEntry],
         }
     }
 
-    let mut out = Vec::new();
-    for e in finals {
+    // The small pictures of the new textures are made on all threads, then written in the order of the rows.
+    let small = crate::par::map(finals, |e| {
         let record = e.original_index.and_then(|i| record_of.get(i).copied().flatten()).map(|r| &records[r]);
+        let mut out = Vec::new();
         let Some(img) = &e.replacement else {
             if is_original_affiliate(p, e) {
-                continue; // affiliates have no record
+                return Ok(out); // affiliates have no record
             }
             if e.original_index.is_none() {
-                return Err("Internal error: new texture without replacement image".into());
+                return Err("Internal error: new texture without replacement image".to_string());
             }
             let r = record.ok_or("Internal error: texture without a TMB record")?;
             out.extend_from_slice(&orig[r.pos..r.pos + r.size]);
-            continue;
+            return Ok(out);
         };
         // The small mip keeps the size and format of the record it replaces. A DXT record (and a new texture on a DXT
         // platform) gets DXT; an uncompressed record gets RGBA4444; an RGBA8888 record keeps its 1x1 form.
@@ -118,6 +119,11 @@ pub(super) fn write_tmb(p: &PlatformInfo, out_path: &Path, all: &[TextureEntry],
         p.endian.wr32(&mut out, payload.len() as u32 + 4);
         p.endian.wr32(&mut out, 0); // RLE word 0: stored raw
         out.extend_from_slice(&payload);
+        Ok(out)
+    });
+    let mut out = Vec::with_capacity(orig.len());
+    for s in small {
+        out.extend_from_slice(&s?);
     }
     fs::write(out_path, out).map_err(|_| format!("Cannot create output TMB: {}", out_path.display()))
 }
@@ -128,14 +134,38 @@ pub(super) fn append_suffix(p: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-pub(super) fn copy_range(input: &mut fs::File, out: &mut impl Write, offset: u64, mut count: u64) -> Result<()> {
-    input.seek(SeekFrom::Start(offset)).map_err(|_| "Seek failed while copying DAT record")?;
-    let mut buffer = vec![0u8; 1 << 20];
-    while count > 0 {
-        let n = count.min(buffer.len() as u64) as usize;
-        input.read_exact(&mut buffer[..n]).map_err(|_| "Unexpected EOF in DAT")?;
-        out.write_all(&buffer[..n]).map_err(|_| "Write failed while rebuilding DAT")?;
-        count -= n as u64;
+/// Records copied unchanged: neighbours in the source are read and written together.
+#[derive(Default)]
+pub(super) struct Run {
+    at: u64,
+    len: u64,
+    buffer: Vec<u8>,
+}
+
+impl Run {
+    pub(super) fn add(&mut self, offset: u64, count: u64, input: &mut fs::File, out: &mut impl Write) -> Result<()> {
+        if self.len > 0 && self.at + self.len != offset {
+            self.write(input, out)?;
+        }
+        if self.len == 0 {
+            self.at = offset;
+        }
+        self.len += count;
+        Ok(())
     }
-    Ok(())
+
+    pub(super) fn write(&mut self, input: &mut fs::File, out: &mut impl Write) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        input.seek(SeekFrom::Start(self.at)).map_err(|_| "Seek failed while copying DAT record")?;
+        self.buffer.resize(4 << 20, 0);
+        while self.len > 0 {
+            let n = self.len.min(self.buffer.len() as u64) as usize;
+            input.read_exact(&mut self.buffer[..n]).map_err(|_| "Unexpected EOF in DAT")?;
+            out.write_all(&self.buffer[..n]).map_err(|_| "Write failed while rebuilding DAT")?;
+            self.len -= n as u64;
+        }
+        Ok(())
+    }
 }

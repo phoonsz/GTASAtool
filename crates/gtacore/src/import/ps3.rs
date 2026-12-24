@@ -6,8 +6,8 @@ use crate::ops::{self, lower};
 use crate::texture::db::{image_hash, TextureDatabase};
 use crate::texture::{txd, ImageRGBA};
 use crate::import::adapt;
-use crate::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{par, Result};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 // (IMG, texture database its models use)
@@ -18,6 +18,8 @@ struct Archive {
     name: &'static str,
     path: PathBuf,
     data: img::Archive,
+    /// Lower-case name -> its first entry in `data`.
+    names: HashMap<String, usize>,
     changed: usize,
 }
 
@@ -115,6 +117,49 @@ impl Item {
             Some(e) => img::read_entry(&self.file, e),
             None => std::fs::read(&self.file).map_err(|e| format!("{}: {e}", self.file.display())),
         }
+    }
+}
+
+/// What can be worked out for one source file before the others are in: its bytes and the converted model with the
+/// texture names it uses (or why they cannot be read). `Plan` takes it over in the order of the files.
+struct Ready {
+    source: Result<Vec<u8>>,
+    /// For a model: archive, entry, whether the entry already holds the source, and what the model is converted for. Not
+    /// valid any more when a file before it in the batch replaced the entry.
+    entries: Vec<(usize, usize, bool, convert::Target)>,
+    converted: Vec<(convert::Target, Converted)>,
+}
+
+struct Converted {
+    model: convert::Prepared,
+    /// Reasons it cannot go into an archive (ops::check_for_archive).
+    problems: Vec<String>,
+    /// Not read for a model that failed or for one of player.img.
+    textures: Option<Result<Vec<String>>>,
+}
+
+fn convert_model(name: &str, source: &[u8], target: convert::Target, prepare: convert::PrepareOptions, textures: bool) -> Converted {
+    let model = convert::prepare_for_target(name, source, target, prepare);
+    let textures = (model.ok && textures).then(|| mesh::load_dff(&model.data).map(|m| m.texture_spellings()));
+    let problems = if model.ok { ops::check_for_archive(name, &model.data, true, &img::Archive::default(), None) } else { Vec::new() };
+    Converted { model, problems, textures }
+}
+
+impl Ready {
+    /// The model for `target`: the one made ahead, else made now.
+    fn take(&mut self, name: &str, source: &[u8], target: convert::Target, prepare: convert::PrepareOptions, textures: bool) -> Converted {
+        match self.converted.iter().position(|(t, c)| *t == target && (c.textures.is_some() || !textures || !c.model.ok)) {
+            Some(i) => self.converted.swap_remove(i).1,
+            None => convert_model(name, source, target, prepare, textures),
+        }
+    }
+}
+
+fn target_of(old: &[u8]) -> convert::Target {
+    if convert::classify_dff(old) == convert::DffKind::MobileNative {
+        convert::Target::Mobile
+    } else {
+        convert::Target::Pc
     }
 }
 
@@ -385,7 +430,9 @@ pub fn plan_full(
     for (name, database) in IMAGES {
         let path = texdb.join(name);
         if path.is_file() {
-            plan.archives.push(Archive { name, data: img::Archive::load(&path)?, path, changed: 0 });
+            let data = img::Archive::load(&path)?;
+            let names = data.entries.iter().enumerate().rev().map(|(i, e)| (lower(&e.name), i)).collect();
+            plan.archives.push(Archive { name, data, names, path, changed: 0 });
         }
         let txt = texdb.join(database).join(format!("{database}.txt"));
         if txt.is_file() {
@@ -407,10 +454,48 @@ pub fn plan_full(
     // so an added row must carry the model's spelling.
     let mut needed: BTreeMap<String, (String, &'static str, String)> = BTreeMap::new();
     let mut spellings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for item in all.iter().filter(|i| !lower(&i.name).ends_with(".txd")) {
-        if map.is_some() && item.entry.is_none() && below_data(&item.file).is_some() {
-            continue; // written by whole_map_files
+    let written_by_map = |item: &Item| map.is_some() && item.entry.is_none() && below_data(&item.file).is_some(); // by whole_map_files
+    let models: Vec<&Item> = all.iter().filter(|i| !lower(&i.name).ends_with(".txd") && !written_by_map(i)).collect();
+    // Where a source file goes: an archive named like one of the game's goes only into that one.
+    let targets_of = |archives: &[Archive], item: &Item| -> Vec<(usize, usize)> {
+        let own = IMAGES.iter().any(|(n, _)| *n == item.origin);
+        let name = lower(&item.name);
+        archives.iter().enumerate().filter(|(_, a)| !own || a.name == item.origin).filter_map(|(k, a)| a.names.get(&name).map(|&i| (k, i))).collect()
+    };
+    // Reading and converting on all threads, a batch at a time; the loop below puts the results in, in order.
+    let ready = |archives: &[Archive], item: &Item| -> Option<Ready> {
+        let name = lower(&item.name);
+        if name.ends_with(".ipl") && !with_ipl || ![".ipl", ".dff", ".col", ".ifp", ".dat"].iter().any(|e| name.ends_with(e)) {
+            return None;
         }
+        let targets = targets_of(archives, item);
+        let new = map.is_some() && !item.origin.is_empty() || add_new && !name.ends_with(".ipl");
+        if targets.is_empty() && !new {
+            return None;
+        }
+        let source = item.read();
+        let (mut converted, mut entries) = (Vec::new(), Vec::new());
+        if let (true, Ok(source)) = (name.ends_with(".dff"), &source) {
+            if targets.is_empty() {
+                let into = archives.iter().find(|a| a.name == item.origin).map_or("gta3.img", |a| a.name);
+                converted.push((convert::Target::Mobile, convert_model(&item.name, source, convert::Target::Mobile, prepare, into != "player.img")));
+            }
+            for (k, i) in targets {
+                let old = img::exact_bytes(&archives[k].data.entries[i]);
+                let (same, target) = (same_bytes(source, &old), target_of(&old));
+                entries.push((k, i, same, target));
+                if !same {
+                    converted.push((target, convert_model(&item.name, source, target, prepare, archives[k].name != "player.img")));
+                }
+            }
+        }
+        Some(Ready { source, entries, converted })
+    };
+    for batch in models.chunks(par::BATCH) {
+      let archives = &plan.archives;
+      let prepared = par::map(batch, |item| ready(archives, item));
+      let mut replaced: BTreeSet<(usize, usize)> = BTreeSet::new();
+      for (&item, ready) in batch.iter().zip(prepared) {
         let name = lower(&item.name);
         let is_ipl = name.ends_with(".ipl");
         if is_ipl && !with_ipl {
@@ -421,15 +506,9 @@ pub fn plan_full(
             plan.note("ignored", &item.origin, &item.name, "type not imported");
             continue;
         }
-        // An archive named like one of the game's goes only into that one.
-        let own = IMAGES.iter().any(|(n, _)| *n == item.origin);
-        let targets: Vec<(usize, usize)> = plan
-            .archives
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| !own || a.name == item.origin)
-            .filter_map(|(k, a)| a.data.find(&item.name).map(|i| (k, i)))
-            .collect();
+        let targets = targets_of(&plan.archives, item);
+        let mut ready = ready.unwrap_or_else(|| Ready { source: if targets.is_empty() { Ok(Vec::new()) } else { item.read() }, entries: Vec::new(), converted: Vec::new() });
+        let source = std::mem::replace(&mut ready.source, Ok(Vec::new()));
         if targets.is_empty() {
             // add_new: a mod that brings models of its own (game build new-map, DECISIONS 109); its loose files too.
             if map.is_some() && !item.origin.is_empty() || add_new && !is_ipl {
@@ -440,7 +519,7 @@ pub fn plan_full(
                     continue;
                 };
                 let at = plan.archives[k].name;
-                let source = item.read()?;
+                let source = source?;
                 let data = if let (true, Some(m)) = (is_ipl, &map) {
                     match crate::import::ipl::remap(&source, &m.from, &m.ids) {
                         Some(r) => {
@@ -452,15 +531,15 @@ pub fn plan_full(
                         None => source,
                     }
                 } else if name.ends_with(".dff") {
-                    let c = convert::prepare_for_target(&item.name, &source, convert::Target::Mobile, prepare);
+                    let Converted { model: c, textures, .. } = ready.take(&item.name, &source, convert::Target::Mobile, prepare, at != "player.img");
                     if !c.ok {
                         plan.note("failed", at, &item.name, c.error);
                         continue;
                     }
                     if at != "player.img" {
                         let database = IMAGES.iter().find(|(n, _)| *n == at).map_or("gta3", |i| i.1);
-                        if let Ok(m) = mesh::load_dff(&c.data) {
-                            for t in m.texture_spellings().iter().filter(|t| !t.is_empty()) {
+                        if let Some(Ok(names)) = textures {
+                            for t in names.iter().filter(|t| !t.is_empty()) {
                                 needed.entry(lower(t)).or_insert((item.name.clone(), database, t.to_string()));
                                 spellings.entry(lower(t)).or_default().insert(t.to_string());
                             }
@@ -471,6 +550,8 @@ pub fn plan_full(
                     source
                 };
                 plan.archives[k].data.add(&item.name, data)?;
+                let last = plan.archives[k].data.entries.len() - 1;
+                plan.archives[k].names.entry(name).or_insert(last);
                 plan.archives[k].changed += 1;
                 plan.note("added entry", at, &item.name, "");
                 continue;
@@ -478,14 +559,17 @@ pub fn plan_full(
             plan.note("new file", &item.origin, &item.name, "");
             continue;
         }
-        let source = item.read()?;
+        let source = source?;
         for (k, index) in targets {
             let at = plan.archives[k].name;
-            let old = img::exact_bytes(&plan.archives[k].data.entries[index]);
-            if same_bytes(&source, &old) {
+            let ahead = ready.entries.iter().find(|e| (e.0, e.1) == (k, index) && !replaced.contains(&(k, index))).map(|e| (e.2, e.3));
+            // The bytes of the entry without its padding; `same_bytes` does not look at padding.
+            let old = if ahead.is_some() { Vec::new() } else { img::exact_bytes(&plan.archives[k].data.entries[index]) };
+            if ahead.map_or_else(|| same_bytes(&source, &old), |a| a.0) {
                 plan.note("identical", at, &item.name, "");
                 continue;
             }
+            let mut checked = None;
             let data = if is_ipl {
                 // The ids are another game's: translate them by model name with the IDE files of both games.
                 if let Some(m) = &map {
@@ -525,23 +609,20 @@ pub fn plan_full(
                 }
                 }
             } else if name.ends_with(".dff") {
-                let target = if convert::classify_dff(&old) == convert::DffKind::MobileNative {
-                    convert::Target::Mobile
-                } else {
-                    convert::Target::Pc
-                };
                 // The model keeps its own texture names: in a bulk import the textures follow it into the database
                 // (renaming by position, as a single replace does, can hand a part another part's texture).
-                let c = convert::prepare_for_target(&item.name, &source, target, prepare);
+                let target = ahead.map_or_else(|| target_of(&old), |a| a.1);
+                let Converted { model: c, problems, textures } = ready.take(&item.name, &source, target, prepare, at != "player.img");
+                checked = Some(problems);
                 if !c.ok {
                     plan.note("failed", at, &item.name, c.error);
                     continue;
                 }
                 if at != "player.img" {
                     let database = IMAGES.iter().find(|(n, _)| *n == at).map_or("gta3", |i| i.1);
-                    match mesh::load_dff(&c.data) {
-                        Ok(m) => {
-                            for t in m.texture_spellings().iter().filter(|t| !t.is_empty()) {
+                    match textures.unwrap_or_else(|| Ok(Vec::new())) {
+                        Ok(names) => {
+                            for t in names.iter().filter(|t| !t.is_empty()) {
                                 needed.entry(lower(t)).or_insert((item.name.clone(), database, t.to_string()));
                                 spellings.entry(lower(t)).or_default().insert(t.to_string());
                             }
@@ -558,19 +639,21 @@ pub fn plan_full(
                 }
                 a.data
             };
-            if same_bytes(&data, &old) {
+            if same_bytes(&data, &plan.archives[k].data.entries[index].data) {
                 plan.note("identical", at, &item.name, "after adapting");
                 continue;
             }
-            let problems = ops::check_for_archive(&item.name, &data, true, &plan.archives[k].data, Some(index));
+            let problems = checked.unwrap_or_else(|| ops::check_for_archive(&item.name, &data, true, &plan.archives[k].data, Some(index)));
             if !problems.is_empty() {
                 plan.note("failed", at, &item.name, problems.join("; "));
                 continue;
             }
             plan.archives[k].data.replace(index, data)?;
+            replaced.insert((k, index));
             plan.archives[k].changed += 1;
             plan.note("replaced", at, &item.name, "");
         }
+      }
     }
     needed.retain(|name, _| !plan.databases.iter().any(|d| d.rows.contains_key(name)));
 
@@ -580,9 +663,11 @@ pub fn plan_full(
     let mut new_txd: Vec<(usize, usize, String, ImageRGBA)> = Vec::new();
     // name -> (TXD, picture) of every source that has it
     let mut missing: BTreeMap<String, Vec<(String, ImageRGBA)>> = BTreeMap::new();
-    for item in all.iter().filter(|i| lower(&i.name).ends_with(".txd")) {
+    let dictionaries: Vec<&Item> = all.iter().filter(|i| lower(&i.name).ends_with(".txd")).collect();
+    let read = |item: &&Item| item.read().and_then(|b| Ok((crate::identify::file_origin(&item.name, &b) == Some("PS2"), txd::read(&b)?)));
+    for (&item, found) in dictionaries.chunks(par::BATCH).flat_map(|batch| batch.iter().zip(par::map(batch, read))) {
         let stem = item.name[..item.name.len() - 4].to_string();
-        let (is_ps2, dict) = match item.read().and_then(|b| Ok((crate::identify::file_origin(&item.name, &b) == Some("PS2"), txd::read(&b)?))) {
+        let (is_ps2, dict) = match found {
             Ok(found) => found,
             Err(e) => {
                 plan.note("failed", &item.origin, &item.name, e);
@@ -673,7 +758,7 @@ pub fn plan_full(
             let detail = format!("database {}x{}, source {}x{}", d.data.width_of(row), d.data.height_of(row), image.width, image.height);
             plan.note("other size", at, &name, detail);
         } else if let Some(gap) =
-            d.data.decode(row).ok().filter(|_| from_ps2 && !whole_map).map(|old| picture_gap(&old, &image)).filter(|&g| g > SAME_PICTURE)
+            (from_ps2 && !whole_map).then(|| d.data.decode(row).ok()).flatten().map(|old| picture_gap(&old, &image)).filter(|&g| g > SAME_PICTURE)
         {
             // The PS2 has other pictures under names the PS3 uses for its own (a plain "yellow" against a helipad "H").
             // Only PS2 dictionaries are judged: a PC or edited TXD with another picture is a retexture. The game's
@@ -785,12 +870,17 @@ fn own_picture(plan: &mut Plan, k: usize, own: usize, stem: &str, image: &ImageR
 
 /// Writes what the plan holds. The first original of every changed file stays as .bak.
 pub fn apply(plan: &Plan) -> Result<()> {
+    apply_with(plan, true)
+}
+
+/// `keep_backup` false: no .bak copies, for files that are copies themselves (the work folder of `game build`).
+pub fn apply_with(plan: &Plan, keep_backup: bool) -> Result<()> {
     for (path, data) in &plan.files {
         let fail = |e: std::io::Error| format!("{}: {e}", path.display());
         if path.is_file() {
             let mut backup = path.clone().into_os_string();
             backup.push(".bak");
-            if !Path::new(&backup).exists() {
+            if keep_backup && !Path::new(&backup).exists() {
                 std::fs::copy(path, &backup).map_err(fail)?;
             }
         } else if let Some(dir) = path.parent() {
@@ -798,15 +888,23 @@ pub fn apply(plan: &Plan) -> Result<()> {
         }
         std::fs::write(path, data).map_err(fail)?;
     }
-    for d in plan.databases.iter().filter(|d| d.changed > 0) {
-        d.data.save_in_place(true)?;
-    }
-    for a in plan.archives.iter().filter(|a| a.changed > 0) {
+    // The archives are written while the databases encode their pictures.
+    let archives = &plan.archives;
+    std::thread::scope(|s| {
+        let archives = s.spawn(move || apply_archives(archives, keep_backup));
+        let databases = plan.databases.iter().filter(|d| d.changed > 0).try_for_each(|d| d.data.save_in_place(keep_backup));
+        let archives = archives.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        databases.and(archives)
+    })
+}
+
+fn apply_archives(archives: &[Archive], keep_backup: bool) -> Result<()> {
+    for a in archives.iter().filter(|a| a.changed > 0) {
         let blob = a.data.build()?;
         let mut backup = a.path.clone().into_os_string();
         backup.push(".bak");
         let fail = |e: std::io::Error| format!("{}: {e}", a.path.display());
-        if !Path::new(&backup).exists() {
+        if keep_backup && !Path::new(&backup).exists() {
             std::fs::copy(&a.path, &backup).map_err(fail)?;
         }
         std::fs::write(&a.path, blob).map_err(fail)?;

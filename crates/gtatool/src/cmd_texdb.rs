@@ -4,7 +4,7 @@ use crate::Options;
 use gtacore::archive::img::{self, Archive};
 use gtacore::texture::db::{self, ListSortKey, TextureDatabase};
 use gtacore::texture::{imageio, txd};
-use gtacore::{ops, Result};
+use gtacore::{ops, par, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -409,16 +409,10 @@ pub fn compare(txt: &Path, source: &Path, report: &Path) -> Result<u8> {
     let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut csv = String::from("status,txd,texture,database_name,source_width,source_height,database_width,database_height,difference\n");
     let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
-    for (txd_name, bytes) in &dicts {
-        let dict = match txd::read(bytes) {
-            Ok(d) => d,
-            Err(e) => {
-                println!("SKIPPED {txd_name}.txd: {e}");
-                *totals.entry("unreadable dictionary").or_insert(0) += 1;
-                continue;
-            }
-        };
-        for t in &dict.textures {
+    // The lines of one dictionary: (status, CSV line) of each texture.
+    let relate = |(txd_name, bytes): &(String, Vec<u8>)| -> Result<Vec<(&str, String)>> {
+        let mut lines = Vec::new();
+        for t in &txd::read(bytes)?.textures {
             // Player databases name rows txd_texture, the others by the texture alone.
             let found = names.get(&lower(&format!("{txd_name}_{}", t.name))).or_else(|| names.get(&lower(&t.name))).copied();
             let (w, h) = (t.image.width, t.image.height);
@@ -451,8 +445,22 @@ pub fn compare(txt: &Path, source: &Path, report: &Path) -> Result<u8> {
                     }
                 }
             };
-            *totals.entry(status).or_insert(0) += 1;
-            csv.push_str(&format!("{status},{},{},{},{w},{h},{dw},{dh},{diff}\n", quote(txd_name), quote(&t.name), quote(&row)));
+            lines.push((status, format!("{status},{},{},{},{w},{h},{dw},{dh},{diff}\n", quote(txd_name), quote(&t.name), quote(&row))));
+        }
+        Ok(lines)
+    };
+    for ((txd_name, _), lines) in dicts.iter().zip(par::map(&dicts, relate)) {
+        match lines {
+            Ok(lines) => {
+                for (status, line) in lines {
+                    *totals.entry(status).or_insert(0) += 1;
+                    csv.push_str(&line);
+                }
+            }
+            Err(e) => {
+                println!("SKIPPED {txd_name}.txd: {e}");
+                *totals.entry("unreadable dictionary").or_insert(0) += 1;
+            }
         }
     }
     write_file(report, csv.as_bytes())?;

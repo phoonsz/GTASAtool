@@ -218,6 +218,11 @@ impl GameFiles {
         v
     }
 
+    /// The size of the game's own file in its archives.
+    pub fn original_size(&self, name: &str) -> Option<u64> {
+        self.archives.get(name).map(|s| s.size)
+    }
+
     /// The game's own file (archives, or the loose USRDIR without archives), ignoring mods.
     pub fn original(&self, name: &str) -> Result<Option<Box<dyn Read>>> {
         if let Some(s) = self.archives.get(name) {

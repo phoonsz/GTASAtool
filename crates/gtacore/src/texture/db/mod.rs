@@ -5,7 +5,7 @@ use super::codec::*;
 use super::text::{self, endian_for_tag, Endian};
 use super::ImageRGBA;
 use crate::Result;
-use std::cell::RefCell;
+use std::sync::Mutex;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -125,13 +125,23 @@ pub struct TextureDatabase {
     crlf: bool,
     pub entries: Vec<TextureEntry>,
     // name -> first non-deleted entry with that name; built on first lookup.
-    name_index: RefCell<Option<HashMap<String, usize>>>,
+    name_index: Mutex<Option<HashMap<String, usize>>>,
     platforms: Vec<PlatformInfo>,
 }
 
 pub fn hash32(data: &[u8]) -> u32 {
+    const fn power(n: u32) -> u32 {
+        33u32.wrapping_pow(n)
+    }
+    const P: [u32; 9] = [power(0), power(1), power(2), power(3), power(4), power(5), power(6), power(7), power(8)];
     let mut h = 0u32;
-    for &b in data {
+    let mut eights = data.chunks_exact(8);
+    // h = h * 33 + b, eight bytes a step
+    for b in &mut eights {
+        let sum = (0..8).fold(0u32, |s, i| s.wrapping_add(u32::from(b[i]).wrapping_mul(P[7 - i])));
+        h = h.wrapping_mul(P[8]).wrapping_add(sum);
+    }
+    for &b in eights.remainder() {
         h = h.wrapping_add(h << 5).wrapping_add(u32::from(b));
     }
     h.wrapping_add(h >> 5)
@@ -161,7 +171,7 @@ impl TextureDatabase {
             rows: Vec::new(),
             crlf: false,
             entries: Vec::new(),
-            name_index: RefCell::new(None),
+            name_index: Mutex::new(None),
             platforms: Vec::new(),
         };
 
@@ -250,7 +260,7 @@ impl TextureDatabase {
     }
 
     pub fn find_by_name(&self, name: &str) -> Option<usize> {
-        let mut cache = self.name_index.borrow_mut();
+        let mut cache = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
         let index = cache.get_or_insert_with(|| {
             let mut map = HashMap::with_capacity(self.entries.len());
             for (i, e) in self.entries.iter().enumerate().filter(|(_, e)| !e.deleted) {
@@ -451,7 +461,7 @@ impl TextureDatabase {
             replacement: Some(image),
             ..Default::default()
         });
-        if let Some(map) = self.name_index.get_mut() {
+        if let Some(map) = self.name_index.get_mut().unwrap_or_else(|e| e.into_inner()) {
             map.insert(name.to_string(), index);
         }
         Ok(index)
@@ -459,12 +469,12 @@ impl TextureDatabase {
 
     pub fn erase(&mut self, index: usize) {
         self.entries[index].deleted = true;
-        *self.name_index.get_mut() = None; // a later duplicate name may now be the match
+        self.invalidate_names(); // a later duplicate name may now be the match
     }
 
     /// Forget the name lookup after entries were edited directly.
     pub fn invalidate_names(&mut self) {
-        *self.name_index.get_mut() = None;
+        *self.name_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// The texture as stored in one platform's DAT, not the first one that decodes.
@@ -559,5 +569,42 @@ impl TextureDatabase {
             s.push_str(", headers OK");
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(w: u32, h: u32) -> ImageRGBA {
+        let mut img = ImageRGBA::new(w, h);
+        let mut x = 0x1234_5678u32;
+        for p in &mut img.pixels {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *p = (x >> 24) as u8;
+        }
+        img
+    }
+
+    #[test]
+    fn mip_levels_are_the_whole_picture_shrunk() {
+        for (w, h) in [(64, 64), (128, 16), (4, 256), (1, 8), (1, 1), (48, 20), (100, 64)] {
+            let img = noise(w, h);
+            let (mut lw, mut lh) = (w, h);
+            for level in mip_chain(&img) {
+                (lw, lh) = ((lw / 2).max(1), (lh / 2).max(1));
+                assert_eq!(level, shrink_image(&img, lw, lh), "{w}x{h} at {lw}x{lh}");
+            }
+            assert_eq!((lw, lh), (1, 1));
+        }
+    }
+
+    #[test]
+    fn hash32_is_the_byte_by_byte_hash() {
+        let data = noise(9, 7).pixels;
+        for len in 0..data.len() {
+            let h = data[..len].iter().fold(0u32, |h, &b| h.wrapping_add(h << 5).wrapping_add(u32::from(b)));
+            assert_eq!(hash32(&data[..len]), h.wrapping_add(h >> 5));
+        }
     }
 }

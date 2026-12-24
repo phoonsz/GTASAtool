@@ -228,9 +228,10 @@ impl Archive {
                 return Err(format!("entry '{}' must be a whole number of sectors (1-65535)", e.name));
             }
         }
-        let mut out = b"VER2".to_vec();
+        let head = (8 + ENTRY_SIZE * self.entries.len()).div_ceil(SECTOR) * SECTOR;
+        let mut out = Vec::with_capacity(head + self.entries.iter().map(|e| e.data.len()).sum::<usize>());
+        out.extend_from_slice(b"VER2");
         out.extend((self.entries.len() as u32).to_le_bytes());
-        let mut body = Vec::new();
         let mut cursor = (8 + ENTRY_SIZE * self.entries.len()).div_ceil(SECTOR) as u32;
         for e in &self.entries {
             let sectors = (e.data.len() / SECTOR) as u16;
@@ -240,11 +241,12 @@ impl Archive {
             let mut field = if e.raw_name.len() == 24 { e.raw_name.clone() } else { e.name.clone().into_bytes() };
             field.resize(24, 0);
             out.extend(field);
-            body.extend_from_slice(&e.data);
             cursor += u32::from(sectors);
         }
-        let mut out = pad(out);
-        out.extend(body);
+        out.resize(head, 0);
+        for e in &self.entries {
+            out.extend_from_slice(&e.data);
+        }
         Ok(out)
     }
 

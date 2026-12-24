@@ -67,6 +67,21 @@ pub fn extract(archive: &Path, out: &Path, names: &[String]) -> Result<u8> {
     Ok(0)
 }
 
+/// The PS2 vertex colours put into the models of a PS3 archive (gtacore::model::prelit).
+pub fn prelit(archive: &Path, out: &Path, ps2: &[String]) -> Result<u8> {
+    if std::fs::canonicalize(out).is_ok_and(|o| std::fs::canonicalize(archive).is_ok_and(|i| i == o)) {
+        return Err("the output must be another file".into());
+    }
+    let mut image = read_file(archive)?;
+    let sources = ps2.iter().map(|p| Archive::load(Path::new(p))).collect::<Result<Vec<_>>>()?;
+    let counts = gtacore::model::prelit::prelit(&mut image, &sources)?;
+    write_file(out, &image)?;
+    for (what, n) in counts.0 {
+        println!("{what:<50} {n}");
+    }
+    Ok(0)
+}
+
 // The checks behind img replace / img add (the same ones the GUI runs). True = go on.
 fn check_for_archive(name: &str, data: &[u8], force: bool, allow_structure: bool, a: &Archive, existing: Option<usize>) -> bool {
     let problems = ops::check_for_archive(name, data, allow_structure, a, existing);
