@@ -15,7 +15,8 @@
 //! GTASAtool img info     ARCHIVE.img          which game version the archive is made for
 //! GTASAtool img mods-img FOLDER OUT.img --game USRDIR [--new] [--force]
 //!                                            PS3 mods/MODS.IMG (patch modsimg): its files replace same-named entries
-//! GTASAtool img prelit   PS3.img OUT.img PS2.img...   the PS2 vertex colours (day, night) put into the PS3 map models
+//! GTASAtool img prelit   PS3.img OUT.img PS2.img... [--brightened LIST]   the PS2 vertex light (day, night) back in the PS3 map models
+//! GTASAtool img pipes    PS3.img OUT.img PS2.img... [--animated]          PS3 models the PS2 draws as buildings marked as buildings
 //! GTASAtool rw check     FILE.dff|FILE.txd     RenderWare chunk-tree check
 //! GTASAtool rw info      FILE.dff              mobile native geometry: attributes, vertex buffer, position range
 //! GTASAtool dff convert  IN.dff OUT.dff pc|mobile   mobile (WDGL) DFF -> PC DFF, or PC DFF -> mobile
@@ -80,6 +81,12 @@ pub struct Options {
     pub mapcache: bool,
     pub no_mods: bool,
     pub compare: String,
+    /// texdb compare: a list of TXD, texture and row to compare, at any size.
+    pub rows: String,
+    /// img prelit: file with the models known to be brightened that the PS2 cannot tell about.
+    pub brightened: String,
+    /// img pipes: also the models with UV animations.
+    pub animated: bool,
     pub allow_resize: bool,
     /// game import: translate and import the IPL files too.
     pub with_ipl: bool,
@@ -121,7 +128,9 @@ usage: GTASAtool <command> ...   (details in README.md)
   img remove   ARCHIVE.img OUT.img NAME...
   img create   OUT.img FILE|FOLDER... --target pc|mobile [--force]
   img mods-img FOLDER OUT.img --game USRDIR [--new] [--force]   PS3 mods/MODS.IMG: replaces same-named entries of every game .img
-  img prelit   PS3.img OUT.img PS2.img...       the PS2 vertex colours (day, night) put into the PS3 map models
+  img uv       PS3.img OUT.img PC.img           the PC's texture positions, rounded and not cut off, in the PS3 models
+  img prelit   PS3.img OUT.img PS2.img... [--brightened LIST]   the PS2 vertex light (day, night) back in the PS3 map models
+  img pipes    PS3.img OUT.img PS2.img... [--animated]   PS3 models the PS2 draws as buildings marked as buildings
   rw check     FILE.dff|FILE.txd
   rw info      FILE.dff
   dff convert  IN.dff OUT.dff pc|mobile
@@ -136,8 +145,9 @@ usage: GTASAtool <command> ...   (details in README.md)
   texdb replace    DATABASE.txt OUTDIR FILE|FOLDER... [--same-size] [--recursive] [--strip-suffix]
   texdb add        DATABASE.txt OUTDIR FILE|FOLDER...
   texdb delete     DATABASE.txt OUTDIR NAME...
+  texdb take   DATABASE.txt PC.img OUTDIR [--rows EXCEPTIONS]   the PC's own data for every texture that is the same picture
   texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
-  texdb compare    DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv
+  texdb compare    DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv [--rows LIST]
   game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--whole-map] [--uv2-in-weights]
   game minfo   USRDIR [--dry-run] [--always]    mods/models/MINFO.BIN for the game plus its mods folder
   game cinfo   USRDIR OUT.BIN [--compare ORIG.BIN] [--no-mods]  models/CINFO.BIN computed from the game's IDE/IPL/COL
@@ -219,6 +229,9 @@ fn run(args: Vec<String>) -> Result<u8> {
             "--uv2-in-weights" => o.target.prepare.uv2_in_weights = true,
             "--sort" => o.sort = value()?,
             "--find" => o.find = value()?,
+            "--rows" => o.rows = value()?,
+            "--brightened" => o.brightened = value()?,
+            "--animated" => o.animated = true,
             "--from-ide" => o.from_ide = value()?,
             "--to-ide" => o.to_ide = value()?,
             "--ide" => o.ide_files.push(value()?),
@@ -262,7 +275,9 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
         ("img", "create") if n >= 3 => return cmd_img::create(p(1), &rest[2..], o),
         ("img", "import-check") if n == 3 => return cmd_img::import_check(p(1), p(2), o),
         ("img", "remove") if n >= 4 => return cmd_img::remove(p(1), p(2), &rest[3..]),
-        ("img", "prelit") if n >= 4 => return cmd_img::prelit(p(1), p(2), &rest[3..]),
+        ("img", "uv") if n == 4 => return cmd_img::uv(p(1), p(2), p(3)),
+        ("img", "pipes") if n >= 4 => return cmd_img::pipes(p(1), p(2), &rest[3..], o.animated),
+        ("img", "prelit") if n >= 4 => return cmd_img::prelit(p(1), p(2), &rest[3..], (!o.brightened.is_empty()).then(|| Path::new(&o.brightened))),
         ("img", "mods-img") if n == 3 => return cmd_img::mods_img(p(1), p(2), o),
         ("game", "import") if n >= 3 => return cmd_game::import(p(1), &rest[2..], o.dry_run, o.allow_resize, o.with_ipl, o.whole_map, o.target.prepare.uv2_in_weights),
         ("game", "minfo") if n == 2 => return cmd_game::minfo(p(1), o.dry_run, o.always),
@@ -286,7 +301,9 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
         ("dff", "convert") if n == 4 && (rest[3] == "pc" || rest[3] == "mobile") => {
             return cmd_rw::convert_file(p(1), p(2), rest[3] == "mobile")
         }
+        ("texdb", "compare") if n == 4 && !o.rows.is_empty() => return cmd_texdb::compare_rows(p(1), p(2), p(3), Path::new(&o.rows)),
         ("texdb", "compare") if n == 4 => return cmd_texdb::compare(p(1), p(2), p(3)),
+        ("texdb", "take") if n == 4 => return cmd_texdb::take(p(1), p(2), p(3), &o.rows),
         ("texdb", "list") if n == 2 => return cmd_texdb::list(p(1), o),
         ("texdb", "validate") if n == 2 => return cmd_texdb::validate(p(1)),
         ("texdb", "export") if n >= 3 => return cmd_texdb::export(p(1), p(2), &rest[3..], &o.platform),

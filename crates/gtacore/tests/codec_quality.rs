@@ -189,6 +189,19 @@ fn pvrtc_refuses_sizes_that_are_not_powers_of_two_and_chains_every_level() {
 }
 
 #[test]
+fn dxt_pictures_that_end_inside_a_block_are_cut_off_there() {
+    let whole = synth("text", 8);
+    let decode = |data: &[u8], dxt5, w, h| if dxt5 { decode_dxt5(data, w, h, Endian::Little) } else { decode_dxt1(data, w, h, Endian::Little) }.unwrap();
+    for dxt5 in [false, true] {
+        let data = encode_dxt_level(&whole, dxt5);
+        let (full, part) = (decode(&data, dxt5, 8, 8), decode(&data, dxt5, 5, 6));
+        for y in 0..6 {
+            assert_eq!(part.pixels[y * 20..][..20], full.pixels[y * 32..][..20]);
+        }
+    }
+}
+
+#[test]
 fn dxt_encoder_quality_on_generated_images() {
     for (kind, floor) in [("gradient", 37.0), ("text", 40.0)] {
         let src = synth(kind, 64);

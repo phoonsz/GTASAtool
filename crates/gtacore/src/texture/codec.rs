@@ -113,6 +113,16 @@ fn put(img: &mut ImageRGBA, x: u32, y: u32, c: Color) {
     }
 }
 
+/// The 16 pixels of a 4x4 block at (x, y); what lies outside the picture is dropped.
+pub(super) fn put_block(img: &mut ImageRGBA, x: usize, y: usize, pixels: &[Color; 16]) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let across = 4.min(w - x);
+    for (row, line) in pixels.chunks_exact(4).enumerate().take(h - y) {
+        let at = ((y + row) * w + x) * 4;
+        img.pixels[at..at + 4 * across].copy_from_slice(line[..across].as_flattened());
+    }
+}
+
 // (2a + b) / 3 and (a + 2b) / 3, per channel.
 fn thirds(a: Color, b: Color) -> [Color; 2] {
     let mix = |x: u8, y: u8| ((2 * u32::from(x) + u32::from(y)) / 3) as u8;
@@ -158,9 +168,7 @@ pub fn decode_dxt1(data: &[u8], w: u32, h: u32, e: Endian) -> Result<ImageRGBA> 
                 let half = |i: usize| ((u32::from(pal[0][i]) + u32::from(pal[1][i])) / 2) as u8;
                 pal[2] = [half(0), half(1), half(2), 255];
             }
-            for n in 0..16 {
-                put(&mut out, bx * 4 + n % 4, by * 4 + n / 4, pal[((bits >> (2 * n)) & 3) as usize]);
-            }
+            put_block(&mut out, bx as usize * 4, by as usize * 4, &std::array::from_fn(|n| pal[((bits >> (2 * n)) & 3) as usize]));
         }
     }
     Ok(out)
@@ -180,11 +188,11 @@ pub fn decode_dxt5(data: &[u8], w: u32, h: u32, e: Endian) -> Result<ImageRGBA> 
             let (c0, c1, cbits) = (e.rd16(&b[8..]), e.rd16(&b[10..]), e.rd32(&b[12..]));
             let mut pal = [rgb565(c0), rgb565(c1), [0; 4], [0; 4]];
             [pal[2], pal[3]] = thirds(pal[0], pal[1]);
-            for n in 0..16u32 {
-                let mut c = pal[((cbits >> (2 * n)) & 3) as usize];
-                c[3] = alpha[((abits >> (3 * n)) & 7) as usize];
-                put(&mut out, bx * 4 + n % 4, by * 4 + n / 4, c);
-            }
+            let pixel = |n: usize| {
+                let [r, g, b, _] = pal[((cbits >> (2 * n)) & 3) as usize];
+                [r, g, b, alpha[((abits >> (3 * n)) & 7) as usize]]
+            };
+            put_block(&mut out, bx as usize * 4, by as usize * 4, &std::array::from_fn(pixel));
         }
     }
     Ok(out)
@@ -506,15 +514,20 @@ fn encode_colour_block(px: &[Color; 16]) -> (u16, u16, u32) {
 
     let lanes = [0, 1, 2].map(|c| px.map(|p| i16::from(p[c])));
     let mut best: Option<(i32, u16, u16, u32)> = None;
-    for (s0, s1) in starts {
+    // The pairs the first start went through: from one of them on, the second start would only repeat it.
+    let mut tried = [None; 4];
+    for (start, (s0, s1)) in starts.into_iter().enumerate() {
         let (mut c0, mut c1) = dxt_order(s0, s1);
-        for _ in 0..4 {
+        for round in 0..4 {
+            if best.is_some_and(|b| b.0 == 0) || start > 0 && tried[..=round].contains(&Some((c0, c1))) {
+                break;
+            }
+            if start == 0 {
+                tried[round] = Some((c0, c1));
+            }
             let (bits, err) = dxt_assign(&lanes, &dxt_palette(c0, c1));
             if best.is_none_or(|b| err < b.0) {
                 best = Some((err, c0, c1, bits));
-            }
-            if err == 0 {
-                break;
             }
             let Some((f0, f1)) = dxt_refit(px, bits) else { break };
             let (n0, n1) = dxt_order(pack565_f(f0), pack565_f(f1));
@@ -569,6 +582,19 @@ fn encode_alpha_block(px: &[Color; 16]) -> (u8, u8, u64) {
     (best.1, best.2, best.3)
 }
 
+/// DXT3 data as DXT5: the colours stay as they are, only the 4 bit alpha is written the other way.
+pub fn dxt3_to_dxt5(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for block in data.chunks_exact(16) {
+        let px = std::array::from_fn(|i| [0, 0, 0, ((block[i / 2] >> (4 * (i & 1))) & 15) * 17]);
+        let (a0, a1, bits) = encode_alpha_block(&px);
+        out.extend([a0, a1]);
+        out.extend_from_slice(&bits.to_le_bytes()[..6]);
+        out.extend_from_slice(&block[8..]);
+    }
+    out
+}
+
 /// Encodes one image level. Partial blocks at the right and bottom edges repeat the last row/column.
 pub fn encode_dxt_level(img: &ImageRGBA, dxt5: bool) -> Vec<u8> {
     let (bw, bh) = (img.width.div_ceil(4), img.height.div_ceil(4));
@@ -615,5 +641,23 @@ pub fn encoding_name(e: u16) -> String {
         ENC_PVRTC4_RGBA => "PVRTC 4bpp".into(),
         ENC_LA8 => "LA8".into(),
         _ => format!("0x{e:X}"),
+    }
+}
+
+#[cfg(test)]
+mod dxt3_tests {
+    use super::*;
+
+    #[test]
+    fn dxt3_becomes_dxt5_with_the_same_colours() {
+        // alpha rows 0, 5, 10, 15 (of 15); any colour half
+        let mut block = vec![0x00, 0x00, 0x55, 0x55, 0xAA, 0xAA, 0xFF, 0xFF];
+        block.extend([0x34, 0x12, 0x78, 0x56, 1, 2, 3, 4]);
+        let out = dxt3_to_dxt5(&block);
+        assert_eq!(out[8..], block[8..]);
+        let image = decode_dxt5(&out, 4, 4, Endian::Little).unwrap();
+        for (y, want) in [0u8, 85, 170, 255].into_iter().enumerate() {
+            assert!(image.pixels[16 * y + 3].abs_diff(want) <= 6, "row {y}: {}", image.pixels[16 * y + 3]);
+        }
     }
 }

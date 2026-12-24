@@ -147,3 +147,49 @@ fn a_ps2_building_atomic_gets_the_pc_building_pipeline() {
     .unwrap();
     assert_eq!(atomic_extensions(&again.data)[0], exts[0]);
 }
+
+// The float form of a skinned model: a REF tag with the weights first, then the positions inline (DECISIONS 129).
+#[test]
+fn skin_weights_sent_before_the_positions_are_kept_and_night_colours_dropped() {
+    let weight = |bone: u32, w: f32| (w.to_bits() & !0x3FF) | ((bone + 1) << 2);
+    let float = |x: f32| x.to_bits();
+    // tag 0: REF to the weights (3 quadwords at address 6); tag 1: RET with 4 quadwords of inline codes
+    let mut split = words(&[0x3000_0003, 6, 0x0100_0404, 0x6C03_8004]);
+    split.extend(words(&[0x6000_0004, 0, 0, 0x6803_8000]));
+    for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0f32]] {
+        split.extend(words(&p.map(float)));
+    }
+    split.extend(words(&[0x6E03_C002, 0x8000_0001, 0x8000_0002, 0x8000_0003])); // one set of colours
+    split.extend(words(&[0x0400_0003, 0x1500_0000, 0]));
+    assert_eq!(split.len(), 96);
+    split.extend(words(&[weight(0, 1.0), 0, 0, 0]));
+    split.extend(words(&[weight(1, 0.75), weight(0, 0.25), 0, 0]));
+    split.extend(words(&[weight(1, 1.0), 0, 0, 0]));
+    let mut native = words(&[4, split.len() as u32, 0]);
+    native.extend(&split);
+    let mut skin = words(&[4, 0x0002_0202, 0x0100]); // platform, 2 bones, 2 used, 2 weights, the used list
+    skin.truncate(10);
+    for _ in 0..2 {
+        skin.extend(words(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0f32].map(float)));
+    }
+    let ext = [
+        chunk(0x50E, &words(&[1, 1, 3, 3, 0])),
+        chunk(0x510, &chunk(1, &native)),
+        chunk(0x116, &chunk(1, &skin)),
+        chunk(0x253_F2F9, &words(&[1, 7, 8, 9])),
+    ]
+    .concat();
+    let mut st = words(&[0x0100_000B, 1, 3, 1]);
+    st.extend([0; 24]);
+    let geo = [chunk(1, &st), chunk(8, &chunk(1, &words(&[0]))), chunk(3, &ext)].concat();
+    let list = [chunk(1, &words(&[1])), chunk(0x0F, &geo)].concat();
+    let out = ps2::ps2_to_pc(&chunk(0x10, &[chunk(1, &words(&[0, 0, 0])), chunk(0x1A, &list)].concat())).unwrap().data;
+
+    let find = |kind: u32| out.windows(4).step_by(1).position(|w| w == kind.to_le_bytes());
+    let at = find(0x116).expect("skin") + 12;
+    assert_eq!(out[at..at + 6], [2, 2, 2, 0, 0, 1]);
+    assert_eq!(out[at + 6..at + 18], [0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+    let w: Vec<f32> = out[at + 18..at + 66].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    assert_eq!(w, [1.0, 0.0, 0.0, 0.0, 0.75, 0.25, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+    assert!(find(0x253_F2F9).is_none(), "the PS2 draws skinned models without night colours");
+}

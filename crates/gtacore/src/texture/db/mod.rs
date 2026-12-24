@@ -52,12 +52,26 @@ pub struct TextureEntry {
     pub original_index: Option<usize>,
     pub deleted: bool,
     pub replacement: Option<ImageRGBA>,
+    /// The new picture as the DXT data of its first level (true: DXT5), which is stored as it is; `replacement` then has only the size.
+    pub blocks: Option<(bool, Vec<u8>)>,
     pub store_as: StoreAs,
     /// The row was not UTF-8 and is held byte-for-byte as Latin-1.
     pub latin1: bool,
 }
 
 impl TextureEntry {
+    /// The new picture, decoded when it is held as DXT data.
+    pub fn new_picture(&self) -> Option<std::borrow::Cow<'_, ImageRGBA>> {
+        let r = self.replacement.as_ref()?;
+        match &self.blocks {
+            None => Some(std::borrow::Cow::Borrowed(r)),
+            Some((dxt5, data)) => {
+                let decode = if *dxt5 { decode_dxt5 } else { decode_dxt1 };
+                decode(data, r.width, r.height, Endian::Little).ok().map(std::borrow::Cow::Owned)
+            }
+        }
+    }
+
     pub fn name_bytes(&self) -> Vec<u8> {
         encode(&self.name, self.latin1)
     }
@@ -127,6 +141,15 @@ pub struct TextureDatabase {
     // name -> first non-deleted entry with that name; built on first lookup.
     name_index: Mutex<Option<HashMap<String, usize>>>,
     platforms: Vec<PlatformInfo>,
+}
+
+/// A new picture for a row, ready to be put into the database it was made for.
+pub struct Replacement {
+    index: usize,
+    line: String,
+    image: ImageRGBA,
+    /// As `TextureEntry::blocks`.
+    pub blocks: Option<(bool, Vec<u8>)>,
 }
 
 pub fn hash32(data: &[u8]) -> u32 {
@@ -413,6 +436,13 @@ impl TextureDatabase {
 
     /// `source_hash` is hash32 of the imported image file's bytes; it is written as png=.
     pub fn replace(&mut self, index: usize, image: ImageRGBA, source_hash: Option<u32>) -> Result<()> {
+        let line = self.replaced_line(index, &image, source_hash)?;
+        self.put(Replacement { index, line, image, blocks: None });
+        Ok(())
+    }
+
+    // The row's text with the new picture, or why the row cannot have it.
+    fn replaced_line(&self, index: usize, image: &ImageRGBA, source_hash: Option<u32>) -> Result<String> {
         if self.is_affiliate(index) {
             // The game crashes when an affiliate gets an image of its own.
             return Err(format!(
@@ -427,14 +457,35 @@ impl TextureDatabase {
         if image.width > 32767 || image.height > 32767 {
             return Err("Texture dimensions must fit into 15 bits".into());
         }
-        let chain = self.writes_mip_chains();
-        let e = &mut self.entries[index];
+        let e = &self.entries[index];
         if e.deleted {
             return Err("Cannot replace a deleted texture".into());
         }
-        e.line = update_image_line(&e.line, &image, source_hash, chain);
-        e.replacement = Some(image);
+        Ok(update_image_line(&e.line, image, source_hash, self.writes_mip_chains()))
+    }
+
+    /// The same with the DXT data of the picture's first level, which is stored untouched (DECISIONS 134).
+    pub fn replace_blocks(&mut self, index: usize, image: ImageRGBA, dxt5: bool, data: Vec<u8>) -> Result<()> {
+        let r = self.replacement(index, image, Some((dxt5, data)))?;
+        self.put(r);
         Ok(())
+    }
+
+    /// `replace` (or, with DXT data, `replace_blocks`) up to the point where the database changes, so that it can be done
+    /// for many rows at once; `put` finishes it.
+    pub fn replacement(&self, index: usize, mut image: ImageRGBA, blocks: Option<(bool, Vec<u8>)>) -> Result<Replacement> {
+        let line = self.replaced_line(index, &image, None)?;
+        if blocks.is_some() {
+            image.pixels = Vec::new();
+        }
+        Ok(Replacement { index, line, image, blocks })
+    }
+
+    pub fn put(&mut self, r: Replacement) {
+        let e = &mut self.entries[r.index];
+        e.line = r.line;
+        e.replacement = Some(r.image);
+        e.blocks = r.blocks;
     }
 
     pub fn add(&mut self, name: &str, image: ImageRGBA, source_hash: Option<u32>) -> Result<usize> {
@@ -485,7 +536,7 @@ impl TextureDatabase {
         };
         if let Some(p) = self.platforms.iter().find(|p| p.tag.eq_ignore_ascii_case(tag)) {
             if p.offsets.get(original).is_some_and(|&o| o >= 0) {
-                return decode_record(p, original, &e.name);
+                return Ok(decode_record(p, original, &e.name)?.0);
             }
         }
         Err(format!("Texture \"{}\" has no {tag} record", e.name))
@@ -498,7 +549,7 @@ impl TextureDatabase {
         if p.offsets.get(original).is_none_or(|&o| o < 0) {
             return None;
         }
-        read_header(p, original).ok().map(|h| h.encoding)
+        read_header(&mut open_dat(&p.dat_path).ok()?, p, original).ok().map(|h| h.encoding)
     }
 
     /// The first mip of a platform's record as stored (RLE undone): (encoding, width, height, bytes).
@@ -516,8 +567,8 @@ impl TextureDatabase {
         if e.deleted {
             return Err("Texture is deleted".into());
         }
-        if let Some(r) = &e.replacement {
-            return Ok((r.clone(), "edited RGBA8888".into()));
+        if let Some(r) = e.new_picture() {
+            return Ok((r.into_owned(), "edited RGBA8888".into()));
         }
         let original = e.original_index.ok_or("New texture has no image data")?;
         if self.is_affiliate(index) {
@@ -534,8 +585,8 @@ impl TextureDatabase {
             if p.offsets.get(original).is_none_or(|&o| o < 0) {
                 continue;
             }
-            match decode_record(p, original, &e.name).and_then(|img| Ok((img, read_header(p, original)?))) {
-                Ok((img, h)) => return Ok((img, format!("{} / {}", p.tag, encoding_name(h.encoding)))),
+            match decode_record(p, original, &e.name) {
+                Ok((img, encoding)) => return Ok((img, format!("{} / {}", p.tag, encoding_name(encoding)))),
                 Err(x) => errors.push(format!("{}: {x}", p.tag)),
             }
         }
@@ -555,11 +606,12 @@ impl TextureDatabase {
         );
         let mut mismatches = 0;
         for p in &self.platforms {
+            let mut dat = open_dat(&p.dat_path).ok();
             for (i, &off) in p.offsets.iter().enumerate() {
                 if off < 0 {
                     continue;
                 }
-                let ok = read_header(p, i).is_ok_and(|h| h.hash == hash16(&self.entries[i].name_bytes()));
+                let ok = dat.as_mut().and_then(|f| read_header(f, p, i).ok()).is_some_and(|h| h.hash == hash16(&self.entries[i].name_bytes()));
                 mismatches += usize::from(!ok);
             }
         }
@@ -587,9 +639,13 @@ mod tests {
     }
 
     #[test]
-    fn mip_levels_are_the_whole_picture_shrunk() {
-        for (w, h) in [(64, 64), (128, 16), (4, 256), (1, 8), (1, 1), (48, 20), (100, 64)] {
-            let img = noise(w, h);
+    fn mip_levels_are_the_picture_shrunk() {
+        let sizes = [(64, 64), (128, 16), (4, 256), (1, 8), (1, 1), (48, 20), (100, 64)];
+        for ((w, h), opaque) in sizes.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+            let mut img = noise(w, h);
+            if opaque {
+                img.pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+            }
             let (mut lw, mut lh) = (w, h);
             for level in mip_chain(&img) {
                 (lw, lh) = ((lw / 2).max(1), (lh / 2).max(1));
@@ -597,6 +653,35 @@ mod tests {
             }
             assert_eq!((lw, lh), (1, 1));
         }
+    }
+
+    /// The plain mean of every box of the whole picture, as opaque pictures have always been shrunk.
+    #[test]
+    fn opaque_levels_are_plain_averages_of_the_whole_picture() {
+        let mut img = noise(16, 8);
+        img.pixels.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        let level = &mip_chain(&img)[1]; // 4x2: boxes of 4x4
+        for (i, p) in level.pixels.chunks_exact(4).enumerate() {
+            let (x, y) = (i % 4 * 4, i / 4 * 4);
+            let sum = |c: usize| (0..16).map(|n| u32::from(img.pixels[((y + n / 4) * 16 + x + n % 4) * 4 + c])).sum::<u32>();
+            assert_eq!(p, [0, 1, 2, 3].map(|c| ((sum(c) + 8) / 16) as u8));
+        }
+    }
+
+    #[test]
+    fn levels_with_alpha_are_averaged_by_alpha() {
+        let picture = |w, pixels: &[[u8; 4]]| ImageRGBA { width: w, height: pixels.len() as u32 / w, pixels: pixels.concat() };
+        // the green under the clear pixels does not show, and a cut-out stays solid
+        let leaf = picture(2, &[[200, 0, 0, 255], [0, 255, 0, 0], [100, 0, 0, 255], [0, 255, 0, 0]]);
+        assert_eq!(shrink_image(&leaf, 1, 1).pixels, [150, 0, 0, 255]);
+        // alpha 100 and 200: (100 * 100 + 200 * 200) / 300, the colour by the same weights
+        assert_eq!(shrink_image(&picture(2, &[[30, 0, 0, 100], [60, 0, 0, 200]]), 1, 1).pixels, [50, 0, 0, 167]);
+        // all clear: the plain colours
+        assert_eq!(shrink_image(&picture(2, &[[10, 20, 30, 0], [30, 40, 50, 0]]), 1, 1).pixels, [20, 30, 40, 0]);
+        // the second level comes from the first, not from the whole picture: 255 and 100 give 211, and not 255, 100, 0, 0
+        let row = picture(4, &[[9, 9, 9, 255], [9, 9, 9, 0], [9, 9, 9, 100], [9, 9, 9, 0]]);
+        let alphas: Vec<Vec<u8>> = mip_chain(&row).iter().map(|l| l.pixels.chunks_exact(4).map(|p| p[3]).collect()).collect();
+        assert_eq!(alphas, [vec![255, 100], vec![211]]);
     }
 
     #[test]

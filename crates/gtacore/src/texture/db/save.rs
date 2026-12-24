@@ -3,9 +3,18 @@
 // Copyright (c) 2026 rod1onov98, MIT License: see LICENSE-MobileTexDBEditor in the texture folder.
 use super::*;
 
+fn encode_as(how: StoreAs, level: &ImageRGBA) -> (u16, Vec<u8>) {
+    match how {
+        StoreAs::Rgba4444 => (ENC_RGBA4444, encode_4444(level)),
+        StoreAs::Dxt1 => (ENC_DXT1, encode_dxt_level(level, false)),
+        StoreAs::Dxt5 => (ENC_DXT5, encode_dxt_level(level, true)),
+        StoreAs::Rgba8888 | StoreAs::Auto => (ENC_RGBA8888, level.pixels.clone()),
+    }
+}
+
 /// The DAT record of a new picture: header, first level and (as the row says) the mip chain. None for a texture without one.
 fn encoded_record(p: &PlatformInfo, e: &TextureEntry) -> Option<Result<Vec<u8>>> {
-    let img = e.replacement.as_ref()?;
+    let img = &*e.new_picture()?;
     if img.width > 0xFFFF || img.height > 0x3FFF {
         return Some(Err(format!("Texture is too large for the DAT header: {}", e.name)));
     }
@@ -22,13 +31,14 @@ fn encoded_record(p: &PlatformInfo, e: &TextureEntry) -> Option<Result<Vec<u8>>>
     if matches!(how, StoreAs::Dxt1 | StoreAs::Dxt5) && (img.width % 4 != 0 || img.height % 4 != 0) {
         how = StoreAs::Rgba8888;
     }
-    let encode = |level: &ImageRGBA| match how {
-        StoreAs::Rgba4444 => (ENC_RGBA4444, encode_4444(level)),
-        StoreAs::Dxt1 => (ENC_DXT1, encode_dxt_level(level, false)),
-        StoreAs::Dxt5 => (ENC_DXT5, encode_dxt_level(level, true)),
-        StoreAs::Rgba8888 | StoreAs::Auto => (ENC_RGBA8888, level.pixels.clone()),
+    if let Some((dxt5, _)) = &e.blocks {
+        how = if *dxt5 { StoreAs::Dxt5 } else { StoreAs::Dxt1 };
+    }
+    let encode = |level: &ImageRGBA| encode_as(how, level);
+    let (encoding, mut payload) = match &e.blocks {
+        Some((dxt5, data)) => (if *dxt5 { ENC_DXT5 } else { ENC_DXT1 }, data.clone()),
+        None => encode(img),
     };
-    let (encoding, mut payload) = encode(img);
     // The row decides: no mipmode (or 1) means the game expects the chain down to 1x1.
     let chain = p.has_ps3_layout() && text::get_int_property(&e.line, "mipmode", 1) != 0;
     if chain {
@@ -91,13 +101,12 @@ impl TextureDatabase {
             let mut sizes: Vec<u32> = Vec::with_capacity(finals.len()); // .sz, 0xFFFFFFFF for affiliates
             let mut kept = Run::default();
 
-            // The new pictures are encoded a batch at a time on all threads and written in the order of the rows.
-            let encoded = finals.chunks(crate::par::BATCH).flat_map(|batch| batch.iter().zip(crate::par::map(batch, |e| encoded_record(p, e))));
-            for (e, record) in encoded {
+            // The new pictures are encoded on all threads and written in the order of the rows.
+            crate::par::in_order(&finals, crate::par::BATCH, |e| encoded_record(p, e), |e, record| -> Result<()> {
                 if e.replacement.is_none() && is_original_affiliate(p, e) {
                     offsets.push(-1);
                     sizes.push(0xFFFF_FFFF);
-                    continue;
+                    return Ok(());
                 }
                 offsets.push(i32::try_from(position).map_err(|_| "Output DAT exceeds signed 32-bit TOC offset range")?);
                 if let Some(record) = record {
@@ -117,7 +126,8 @@ impl TextureDatabase {
                     position += span;
                     sizes.push(span.wrapping_sub(12) as u32);
                 }
-            }
+                Ok(())
+            })?;
             kept.write(&mut input, &mut dat)?;
             dat.flush().map_err(|_| "Failed finalizing output DAT")?;
             drop(dat);

@@ -70,7 +70,8 @@ pub(super) fn write_tmb(p: &PlatformInfo, out_path: &Path, all: &[TextureEntry],
     let small = crate::par::map(finals, |e| {
         let record = e.original_index.and_then(|i| record_of.get(i).copied().flatten()).map(|r| &records[r]);
         let mut out = Vec::new();
-        let Some(img) = &e.replacement else {
+        let picture = e.new_picture();
+        let Some(img) = picture.as_deref() else {
             if is_original_affiliate(p, e) {
                 return Ok(out); // affiliates have no record
             }

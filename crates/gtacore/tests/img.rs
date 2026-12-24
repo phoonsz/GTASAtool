@@ -1,7 +1,7 @@
 //! IMG archives (port of the Img_* tests of tests/test_img.cpp).
 mod common;
 use common::*;
-use gtacore::archive::img::{self, Archive, Entry, SECTOR};
+use gtacore::archive::img::{self, Archive, ArchiveFile, Entry, SECTOR};
 
 fn named(entries: Vec<(&str, Vec<u8>)>) -> Archive {
     let mut a = Archive::default();
@@ -49,6 +49,50 @@ fn parse_build_round_trip_is_byte_identical() {
     assert_eq!(again.entries.len(), 2);
     assert_eq!(again.build().unwrap(), blob);
     assert_eq!(blob.len() % SECTOR, 0);
+}
+
+#[test]
+fn an_archive_read_from_its_file_is_the_parsed_one() {
+    let good = named(vec![("a.dff", clump(100)), ("b.col", vec![7; 3000]), ("c.txd", chunk(0x16, &[1; 40]))]).build().unwrap();
+    // a gap with data and one without, a second size word, more data after the last entry (not a whole sector)
+    let mut gaps = directory(&[(2, 1, "a.dff"), (4, 1, "b.col")]);
+    gaps[8 + 6] = 1;
+    for data in [&[9; 5][..], &clump(8), &[], &[1; 10]] {
+        add_sector(&mut gaps, data);
+    }
+    gaps.extend([3; 7]);
+    let mut drifted = directory(&[(1, 1, "one.dff"), (3, 1, "two.dff")]);
+    add_sector(&mut drifted, &clump(100));
+    add_sector(&mut drifted, &clump(200));
+    let outside = directory(&[(1, 1, "a.col"), (900, 1, "b.col")]);
+    let cut = good[..good.len() - SECTOR].to_vec();
+    let empty = b"VER2\0\0\0\0".to_vec();
+    let file = std::env::temp_dir().join(format!("gtacore_archive_file_{}.img", std::process::id()));
+    for blob in [good, gaps, drifted, outside, cut, empty, b"VER2\x09\0\0\0".to_vec(), b"VER1".to_vec()] {
+        std::fs::write(&file, &blob).unwrap();
+        let (whole, opened) = match (Archive::parse(&blob), ArchiveFile::open(&file)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (a, b) => {
+                assert_eq!(a.err().unwrap(), b.err().unwrap());
+                continue;
+            }
+        };
+        assert_eq!(opened.names().collect::<Vec<_>>(), names(&whole));
+        assert_eq!(opened.warnings().unwrap(), whole.warnings);
+        for (i, e) in whole.entries.iter().enumerate() {
+            assert_eq!(opened.stored(i).unwrap(), e.data);
+            assert_eq!(opened.exact(i).unwrap(), img::exact_bytes(e));
+        }
+        let loaded = opened.into_archive().unwrap();
+        assert_eq!(format!("{loaded:?}"), format!("{whole:?}"));
+        let built = loaded.build().unwrap();
+        assert_eq!(loaded.builds_to(&blob).unwrap(), built == blob);
+        assert!(loaded.builds_to(&built).unwrap());
+        loaded.write_to(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), built);
+    }
+    std::fs::remove_file(&file).unwrap();
+    assert!(ArchiveFile::open(&file).err().unwrap().starts_with("cannot open"));
 }
 
 #[test]

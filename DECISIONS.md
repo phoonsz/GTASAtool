@@ -1140,3 +1140,118 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
 - Seen in the game (RPCS3) by the owner: the sidewalk corner is even. The dark fence in the start alley (laejeffers04.dff,
   boardgate_law) is the PS2's own light (34 against 206 round the corner); a PS2 picture at 06:48 shows the same.
 - SA_Patcher's prelit_ps2.py had the old rule and is gone; its patch asks for 1.4.1, which is why `--version` exists.
+
+## 129. PS2 models with the weights before the positions lost their skin (2026-12-24)
+- Found by diechrist with the PS2 map: 11 skinned models of gta3.img came out with all weights 0 (bball_net, bones, fhandl, fhandr,
+  lhand, mtsafe, parachute, rhand, shandl, shandr, tattoo_kit). They are in the PS2's float form: a REF tag unpacks the weights
+  (V4-32, 0x8004) before the inline positions (V3-32, 0x8000) open the batch, and `ps2.rs` dropped weights without vertices.
+  Now they wait for the positions. 88 models of the PS2's cutscene.img had the same fault.
+- These models use the PS2's own skin pipeline (Right To Render 0x131, 0x11002), whose data holds one set of colours: the night
+  colours in the plugin (mtsafe, parachute) are never drawn. They are dropped for skinned geometry; kept, the PS3 sends the model to
+  its building pipeline, which has no skinned shader.
+- Checked: weights (within 0.0001), bones, matrices, triangles and day colours of the 11 equal the PC's; 49,551 points of the 88
+  cutscene models equal the PC's. Of 27,991 PS2 DFFs converted to PC and to mobile only these change; `game build` with the
+  whole PS2 map differs in these 11 models of gta3.img and nowhere else. Not yet seen in the game.
+
+## 130. The row the game reads for a TXD: spelling, marks, owners and parents (2026-12-24)
+- Found with SA_Patcher's PS2 map: "black256" of GAP.txd and SCUMMY.txd had its PS2 picture on a row the game never reads.
+- GetEntry (PS3 0x7ecc8) compares a hash of the name as it is written (0x7af44, no lowering), first match in the list. The TXD part of
+  NAME_<txd> is the TXD's stored name, copied as the first IDE line writes it (AddTxdSlot; 0x610240 hands it to GetTexture). So
+  "black256_gap" and "black256_GAP" are two rows, and only the second is read: gen_int5.ide says GAP. 693 of the 3,019 TXD names in the IDE
+  files are not all lower case; the import wrote every NAME_<txd> in lower case. Now it takes the IDE's spelling (after the
+  import's own changes to the IDE files), and a row in another spelling is not taken for the TXD's own.
+- The original PS3 database has the same slip (143 rows in lower case for a TXD spelled otherwise in gta3, 13 in gta_int) and three rows spelled as
+  the IDE does. An import replaces what it brings; the rest stays as the game has it.
+- hassibling counts on every row passed on the way from NAME to its picture, not on NAME only (kb_ivy2_256 is an affiliate of a marked row).
+  When the TXD's row was already there as an affiliate the mark was not set at all (telewireslong2). In a whole map a NAME_<txd> row
+  that is there but not marked is used and NAME gets the mark.
+- A picture row named NAME_<txd> belongs to that TXD: its picture goes there whatever the others that point to it hold
+  (dirty01_boxybld2_sfw); before, the majority took it and the owner's went to NAME_<txd>_<txd>, which nothing reads.
+- A name the database holds in two spellings (BLOCKlod, BLOCKLOD: 14 names in gta3, 9 in gta_int): each model reads its own spelling, so
+  all of them get the TXD's picture. A texture a model needs must be in the database of the model's archive: the same name in another one does
+  not count (skylightkb, shitydoor1_256, kbcornice_2_128 were nowhere to be found by their models).
+- txdp: where a model's TXD lacks the texture, the PS2 shows the parent's; the PS3 has no parents and reads NAME_<own TXD> or NAME. In a whole map
+  that TXD now counts as holding the parent's picture (ws_rooftarmac1 in Idlewood, ws_freeway1).
+- Checked by following GetTexture for every texture of every model with an IDE line, against img= of the PS2 picture: 30,385 pairs whose
+  TXD holds the texture, 439 wrong before (323 + 113 another picture, 3 nothing), 0 now; 278 through a parent, 12 wrong before, 0 now. Everything
+  outside texdb is byte-identical. Not yet seen in the game.
+- Tests: texdb ps3_import_spells_a_txd_row_as_the_ide_does, ps3_import_gives_every_txd_the_row_the_game_reads,
+  ps3_import_gives_a_txd_the_picture_of_its_parent.
+
+## 131. texdb compare --rows: chosen pairs, the exact row, any size (2026-12-24)
+- For SA_Patcher's texclash (game without the PS2 map). `compare` looks a TXD texture up ignoring case and by the TXD_texture name of the
+  player databases, and calls every larger database picture "database is larger" without looking at it. So it missed cscrackpipe01 of
+  labig2int2 (another picture at another size), called desn2_peckers' sw_olddrum1 fine, and listed 119 textures the game already shows
+  right through NAME_<txd>.
+- `--rows LIST` takes TXD, texture and database row (as spelled) a line; the caller looks the row up as the game does (130). Pictures of
+  two sizes are compared at the smaller width and height, each pixel the alpha-weighted mean of the ones it covers. Same limit of 20.
+- Seen with it: rows of the original PS3 database that are never found for their spelling (ws_oldpaintedyello of SFSE_hubstuff,
+  ws_scaffoldscreen of scaffolding_SFX, a51_handrail of CEphotoblockcs_t, sw_wheel1 of CE_terminal).
+- Test: cmd_texdb pictures_of_two_sizes_are_compared.
+
+## 132. `img prelit`: the phone version's +18 is taken off the PS3's own colours (2026-12-24)
+- The phone version, and so the PS3, holds the PC's vertex light + 18, in the same vertex order, stopping at 255: exactly so in 31,494,366 of
+  31,911,174 values of gta3.img. It cannot be read anywhere as a number; it is added into each colour. A few hundred models never got it.
+- So the light is undone on the PS3's own value (128 looked for the PS2 colour of each corner, and 1.5% of the values of gta3, 14% of gta_int, came
+  from another corner). Per geometry: every vertex with a PS2 vertex at its place votes (PS3 = PS2 + 18, or PS3 = PS2); no colour under 18.
+- The PS2's light stops at 230 where the PC goes on to 255, but for 119 models (int_boxing07, range_main, tag_01). min(x - 18, 230) gives the PS2's
+  value at 255 too.
+- The PS2's colour is taken only where its triangle has another light and no PS2 vertex at the place has the undone colour (chapel_sfn, vgseland08_lvs).
+- Some models have the day colours again where the night ones belong (ryders_wall_stuf.dff, 402 of 402 corners). When most places of a set have no such colour
+  on the PS2, the set is another light and takes the PS2's, also from a corner within 0.1 units (a picture stands 0.04 further off its wall on the PS3).
+- `--brightened LIST`: models known to have the sum that the PS2 has not or cut another way (123 names; alphbrk*_las).
+- The copy of the night colours in the plugin 0x253F2F9 is written too; it kept the old light and `dff convert ... pc` reads that one.
+- Reading: files with several geometries declare sizes without the night colours (bigsprunkpole, bar_barrier10: only the first was read, the model was
+  left); gaps no rule explains (aw_streettree1); a last chunk or clump that claims more than the file has (range_main). The geometries can be in another
+  order than the PS2's (bar_barrier10): paired by the places they share.
+- Checked with SA_Patcher's ghidra/scripts/tools/modelcheck.py on all 14,865 models: about 12,500 were 18 too bright, none now; 13,051 models change, and only in
+  colour bytes. Not yet seen in the game.
+- Tests: the_added_18_is_taken_off_again, geometries_after_one_with_night_colours.
+
+## 133. `img prelit`: where "PS3 = PC + 18" does not hold (2026-12-24)
+- Found by drawing 145 places of the map side by side: trees black and casino signs dark on the PS3 only, after 132.
+- 27 models (trees and bushes such as sm_veg_tree4, new_bushtest, veg_palm04; chapel_sfn, model_plane_big1) have a mesh or a light of the phone version's
+  own: taking 18 off made new_bushtest 0 (PS2 and PC: 60). They are listed as `=name` in the --brightened file and take the light of the nearest PS2 vertex,
+  as before 132. Which ones: after 132 their average light was more than 5 away from both the PS2's and the PC's. A rule without the list (few shared places
+  and another average) also caught 11 models of the PC's own mesh, where the undone value is exact.
+- casinoblock3_nt and casinoblock41_nt (drawn at night only) have one set, which holds the PS2's NIGHT light: the PS2 set that more places agree with.
+- 18 models have no night light on the PS2 (ap_jumbo_01, cj_airprt_bar): it draws the day light at all hours; the PC has zeros there and the PS3 18. Night = day.
+- No day colours on the PS2 (otb_machine): the night set of its converted file is a filler of 255 and is not used.
+- Check for this: the average light of every model against both games, whatever the mesh (modelcheck.py compares corners and cannot see it).
+
+## 134. `texdb take` and `img uv`: the phone version compressed the PC's textures again and cut its positions off (2026-12-24)
+- Found by the owner in drawings of 145 places: the PS3 looked washed, with compression artefacts, and "misaligned" on nearly every one.
+- 11,382 of the 12,125 pictures that have a PC twin of the same size are the PC's, compressed a second time (typical difference 2.4 of 255). PC and PS3
+  use the same DXT1; DXT3 becomes DXT5 with the colour half untouched. `texdb take` stores the PC's first level as it is; the smaller levels are made from it.
+  gta3: 86% of the PC textures are then exactly the PC's in the PS3 database (1.7% before), gta_int 90%. The rest share a name with another picture.
+- One of the three versions differs: the other two decide (`--rows`: `+ROW` the PC's although it looks different, `-ROW` the database's). stormdrain2_nt, CJ_WOOD1,
+  sm_bark_light: PS2 = PC, the PS3 20-60 darker. pinkshop: PS2 = PS3.
+- Texture positions are shorts in steps of 1/512; the shader only divides. 99.5% of 14.9 million values are the PC's floats cut toward zero, not rounded: a shift of up to a
+  step, always to the same side. `img uv` rounds those (and only those) from the PC's file: 6.05 million in 14,072 models; 99.9% are then the nearest step.
+- hasdetail=N: the picture is multiplied by detail picture N (mobile database, isdetail=N) x 2, repeated detailtile/10 times. All are about neutral (0.9 to 1.04) but 14,
+  "Detail_Darken" = 0.71, on 128 rows of light walls: the phone version's way to tame its own +18 light. Not wanted with the PS2's light.
+- Tests: only_a_cut_off_position_is_rounded, dxt3_becomes_dxt5_with_the_same_colours.
+
+## 135. `img pipes`: PS3 models without the building pipeline mark are lit like loose objects (2026-12-24)
+- Found by the owner in the Four Dragons casino: the slot machines (kb_bandit_u, gta_int.img) far too bright, with vertex light and pictures equal to the PS2's.
+- The PS2 file says for every atomic which pipeline draws it (Right To Render 0x1F: 0x131, 0x53F20080/82/8C/8E/90 = building). The mobile game reads its own plugin 0x253F2F3
+  or takes the building pipeline when there are night colours (IsCBPCPipelineAttached, DECISIONS 125). With neither, CObject / CEntity set bLightObject: the ambient and sun light of peds and
+  cars is added to the light stored in the vertices. 600 models of the PS3 are buildings on the PS2 and have neither (452 in gta3, 148 in gta_int; stock files too).
+- `img pipes` adds 0x253F2F3 = 0x53F2009C to those atomics, as the PS3's own chinafurn2 has it: 16 bytes, and the sizes of extension, atomic and clump.
+- Left alone: models without vertex colours on the PS3 (63: gym_bike, blockpallet; the phone version gave them normals, they need the light), and by default the 22 with UV animations (triad_neon),
+  because the stock building pipeline does not play them (SA_Patcher's patch uvanimbld does: `--animated`).
+- Breakable things (dyn_post_box, cr_ammobox) hold data after the last geometry that no size counts: the atomics are looked for after it.
+- Checked byte by byte: nothing but the mark and three sizes a mark changes. Test: a_ps2_building_without_night_colours_is_marked.
+
+## 136. Reading only what is asked for, writing on all threads (2026-12-24)
+- `img extract` of three names read and copied the whole archive (900 MB, 1.8 GB of memory); `texdb export` opened the .dat three times for each of 12,500 rows and wrote PNGs on one thread.
+- `archive::img::ArchiveFile` reads the directory and the entries asked for; when the directory does not fit the data it falls back to parsing the whole file. `par::map_by`: work that writes files,
+  files of the same name in their order on one thread. `par::in_order`: threads work, the results are used in the input's order, with a limit on how many wait (memory stays small).
+- Same bytes, messages and exit codes as 1.4.1 plus 129-135: 79 commands, 121,000 files, with all threads and with GTASATOOL_THREADS=1. One difference: when a write fails halfway, some later files may already be there.
+
+## 137. Smaller levels of pictures with alpha are averaged by alpha (2026-12-24)
+- Found while checking why plants look darker on the PS3: `texdb take` (134) builds the smaller levels again, with a plain average. The game's shader cuts at alpha 0.5, so thin things lost their area: at level 3, 124
+  rows of gta3 kept under 70% of it, fences and wires (fence_64, telewires_law, des_indrails) nearly none.
+- The stock database averages all channels weighted by alpha: RGB = sum(rgb * a) / sum(a), A = sum(a * a) / sum(a), each level from the one above. Hard cut-outs come out
+  almost always the same as the stock levels; soft alpha a little more solid (alpha +3 of 255 at level 1, +13 at level 3), so the stock was probably not made with one rule. Average
+  alpha error against 784 stock pictures, plain and by alpha: level 1 7.4 / 3.5, level 2 18.1 / 8.0, level 3 31.4 / 13.5. Opaque pictures do not change.

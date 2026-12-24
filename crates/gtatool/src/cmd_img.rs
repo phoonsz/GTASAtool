@@ -1,10 +1,12 @@
 //! The img commands.
 use crate::common::*;
 use crate::{Options, TargetOptions};
-use gtacore::archive::img::{self, Archive};
+use gtacore::archive::img::{self, Archive, ArchiveFile};
 use gtacore::model::{convert, rw};
-use gtacore::{ops, Result};
+use gtacore::{ops, par, Result};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 fn platform_name(t: convert::Target) -> &'static str {
     match t {
@@ -17,11 +19,13 @@ fn platform_name(t: convert::Target) -> &'static str {
 pub fn list(archive: &Path) -> Result<u8> {
     let a = Archive::load(archive)?;
     println!("{:<28} {:>8} {:>10}  top-level RW chunks", "name", "sectors", "bytes");
-    for e in &a.entries {
-        let exact = img::exact_bytes(e);
+    let lines = par::map(&a.entries, |e| {
         let w = rw::check(&e.data);
         let chunks = if w.errors.is_empty() { w.top_level.len() } else { 0 };
-        println!("{:<28} {:>8} {:>10}  {chunks}", e.name, e.data.len() / img::SECTOR, exact.len());
+        format!("{:<28} {:>8} {:>10}  {chunks}", e.name, e.data.len() / img::SECTOR, img::exact_bytes(e).len())
+    });
+    for line in lines {
+        println!("{line}");
     }
     for w in &a.warnings {
         println!("WARNING: {w}");
@@ -49,32 +53,36 @@ pub fn validate(archive: &Path) -> Result<u8> {
 }
 
 pub fn extract(archive: &Path, out: &Path, names: &[String]) -> Result<u8> {
-    let a = Archive::load(archive)?;
+    let a = ArchiveFile::open(archive)?;
     create_dirs(out)?;
-    let mut n = 0;
-    for e in &a.entries {
-        if !names.is_empty() && !names.iter().any(|w| w.eq_ignore_ascii_case(&e.name)) {
-            continue;
-        }
-        // An entry name must not lead outside the output folder.
-        if e.name.contains(['/', '\\', ':']) || e.name.is_empty() || e.name == ".." || e.name == "." {
-            return Err(format!("unsafe entry name '{}'", e.name));
-        }
-        write_file(&out.join(&e.name), &img::exact_bytes(e))?;
-        n += 1;
+    let asked: HashSet<String> = names.iter().map(|n| lower(n)).collect();
+    let mut wanted: Vec<usize> = (0..a.len()).filter(|&i| asked.is_empty() || asked.contains(&lower(a.name(i)))).collect();
+    // An entry name must not lead outside the output folder: nothing from the first such name on is written.
+    let unsafe_at = wanted.iter().position(|&i| !is_safe_name(a.name(i)));
+    let refused = unsafe_at.map(|at| wanted.split_off(at)[0]);
+    for done in par::map_by(&wanted, |&i| par::file_key(a.name(i)), |&i| write_file(&out.join(a.name(i)), &a.exact(i)?)) {
+        done?;
     }
-    println!("extracted {n} file(s) to {}", out.display());
+    if let Some(i) = refused {
+        return Err(format!("unsafe entry name '{}'", a.name(i)));
+    }
+    println!("extracted {} file(s) to {}", wanted.len(), out.display());
     Ok(0)
 }
 
 /// The PS2 vertex colours put into the models of a PS3 archive (gtacore::model::prelit).
-pub fn prelit(archive: &Path, out: &Path, ps2: &[String]) -> Result<u8> {
+/// `brightened`: a file with one model name a line, for models the PS2 cannot tell about.
+pub fn prelit(archive: &Path, out: &Path, ps2: &[String], brightened: Option<&Path>) -> Result<u8> {
     if std::fs::canonicalize(out).is_ok_and(|o| std::fs::canonicalize(archive).is_ok_and(|i| i == o)) {
         return Err("the output must be another file".into());
     }
     let mut image = read_file(archive)?;
-    let sources = ps2.iter().map(|p| Archive::load(Path::new(p))).collect::<Result<Vec<_>>>()?;
-    let counts = gtacore::model::prelit::prelit(&mut image, &sources)?;
+    let sources = ps2.iter().map(|p| ArchiveFile::open(Path::new(p))).collect::<Result<Vec<_>>>()?;
+    let listed = match brightened {
+        Some(p) => String::from_utf8_lossy(&read_file(p)?).lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect(),
+        None => std::collections::HashSet::new(),
+    };
+    let counts = gtacore::model::prelit::prelit(&mut image, &sources, &listed)?;
     write_file(out, &image)?;
     for (what, n) in counts.0 {
         println!("{what:<50} {n}");
@@ -82,11 +90,57 @@ pub fn prelit(archive: &Path, out: &Path, ps2: &[String]) -> Result<u8> {
     Ok(0)
 }
 
+/// The building pipeline mark in the PS3 models that the PS2 draws as buildings (gtacore::model::pipes).
+pub fn pipes(archive: &Path, out: &Path, ps2: &[String], animated: bool) -> Result<u8> {
+    if std::fs::canonicalize(out).is_ok_and(|o| std::fs::canonicalize(archive).is_ok_and(|i| i == o)) {
+        return Err("the output must be another file".into());
+    }
+    let mut ours = Archive::load(archive)?;
+    let sources = ps2.iter().map(|p| ArchiveFile::open(Path::new(p))).collect::<Result<Vec<_>>>()?;
+    let counts = gtacore::model::pipes::mark_buildings(&mut ours, &sources, animated)?;
+    ours.write_to(out)?;
+    for (what, n) in counts.0 {
+        println!("{what:<50} {n}");
+    }
+    Ok(0)
+}
+
+/// The PC's texture positions, rounded, in the models of a PS3 archive (gtacore::model::uvround).
+pub fn uv(archive: &Path, out: &Path, pc: &Path) -> Result<u8> {
+    if std::fs::canonicalize(out).is_ok_and(|o| std::fs::canonicalize(archive).is_ok_and(|i| i == o)) {
+        return Err("the output must be another file".into());
+    }
+    let mut image = read_file(archive)?;
+    let counts = gtacore::model::uvround::round_positions(&mut image, &ArchiveFile::open(pc)?)?;
+    write_file(out, &image)?;
+    for (what, n) in counts.0 {
+        println!("{what:<50} {n}");
+    }
+    Ok(0)
+}
+
+/// A file made ready for an archive on one of the threads: what to print, then its data, or None when it was refused.
+#[derive(Default)]
+struct Ready {
+    lines: Vec<String>,
+    data: Option<Vec<u8>>,
+}
+
+impl Ready {
+    /// Prints the lines and gives the data.
+    fn told(self) -> Option<Vec<u8>> {
+        for line in &self.lines {
+            println!("{line}");
+        }
+        self.data
+    }
+}
+
 // The checks behind img replace / img add (the same ones the GUI runs). True = go on.
-fn check_for_archive(name: &str, data: &[u8], force: bool, allow_structure: bool, a: &Archive, existing: Option<usize>) -> bool {
+fn check_for_archive(name: &str, data: &[u8], force: bool, allow_structure: bool, a: &Archive, existing: Option<usize>, lines: &mut Vec<String>) -> bool {
     let problems = ops::check_for_archive(name, data, allow_structure, a, existing);
     for p in &problems {
-        println!("{} {name}: {p}", if force { "WARNING" } else { "ERROR" });
+        lines.push(format!("{} {name}: {p}", if force { "WARNING" } else { "ERROR" }));
     }
     problems.is_empty() || force
 }
@@ -100,28 +154,24 @@ pub fn rebuild(archive: &Path, out: &Path, force: bool) -> Result<u8> {
         println!("REFUSED: {} unlisted sector(s) would be lost; rerun with --force to rebuild anyway", a.unlisted_sectors);
         return Ok(1);
     }
-    write_file(out, &a.build()?)?;
+    a.write_to(out)?;
     println!("wrote {} ({} entries, directory rewritten to match the data)", out.display(), a.entries.len());
     Ok(0)
 }
 
-// Runs a file through prepare_for_target (when --target was given) and prints what was done.
-fn prepare_file(name: &str, data: &mut Vec<u8>, t: &TargetOptions) -> bool {
+// Runs a file through prepare_for_target (when --target was given) and says what was done.
+fn prepare_file(name: &str, data: &mut Vec<u8>, t: &TargetOptions, lines: &mut Vec<String>) -> bool {
     let Some(target) = t.target else { return true };
     let p = convert::prepare_for_target(name, data, target, t.prepare);
-    for w in &p.warnings {
-        println!("WARNING {name}: {w}");
-    }
+    lines.extend(p.warnings.iter().map(|w| format!("WARNING {name}: {w}")));
     if !p.ok {
-        println!("ERROR {name}: cannot prepare for {}: {}", platform_name(target), p.error);
+        lines.push(format!("ERROR {name}: cannot prepare for {}: {}", platform_name(target), p.error));
         return false;
     }
     if p.action != "copied" {
-        println!("  {name}: {}", p.action);
+        lines.push(format!("  {name}: {}", p.action));
     }
-    for tex in &p.textures {
-        println!("  {name} needs texture {tex}");
-    }
+    lines.extend(p.textures.iter().map(|tex| format!("  {name} needs texture {tex}")));
     *data = p.data;
     true
 }
@@ -139,6 +189,17 @@ fn expand_inputs(inputs: &[String]) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+// A new entry: the file converted (with --target) and checked.
+fn ready_to_add(file: &Path, o: &Options, a: &Archive) -> Result<Ready> {
+    let name = file_name(file);
+    let mut data = read_file(file)?;
+    let mut r = Ready::default();
+    if prepare_file(&name, &mut data, &o.target, &mut r.lines) && check_for_archive(&name, &data, false, false, a, None, &mut r.lines) {
+        r.data = Some(data);
+    }
+    Ok(r)
+}
+
 pub fn create(out: &Path, inputs: &[String], o: &Options) -> Result<u8> {
     let Some(target) = o.target.target else { return Err("img create needs --target pc|mobile".into()) };
     if out.exists() && !o.force {
@@ -146,77 +207,106 @@ pub fn create(out: &Path, inputs: &[String], o: &Options) -> Result<u8> {
     }
     let mut a = Archive::parse(b"VER2\0\0\0\0")?;
     let mut count = 0;
-    for file in expand_inputs(inputs)? {
-        let name = file_name(&file);
-        let mut data = read_file(&file)?;
-        if !prepare_file(&name, &mut data, &o.target) || !check_for_archive(&name, &data, false, false, &a, None) {
-            return Ok(1);
+    for files in expand_inputs(inputs)?.chunks(par::BATCH) {
+        for (file, ready) in files.iter().zip(par::map(files, |f| ready_to_add(f, o, &a))) {
+            let name = file_name(file);
+            let Some(data) = ready?.told() else { return Ok(1) };
+            if a.find(&name).is_some() {
+                return Err(format!("'{name}' is listed twice"));
+            }
+            let size = data.len();
+            a.add(&name, data)?;
+            println!("added {name} ({size} bytes)");
+            count += 1;
         }
-        if a.find(&name).is_some() {
-            return Err(format!("'{name}' is listed twice"));
-        }
-        let size = data.len();
-        a.add(&name, data)?;
-        println!("added {name} ({size} bytes)");
-        count += 1;
     }
-    write_file(out, &a.build()?)?;
+    a.write_to(out)?;
     println!("wrote {}: {count} file(s) for {}", out.display(), platform_name(target));
     Ok(0)
 }
 
+// The file for the entry `index`: adapted to it and converted (with --target), and checked.
+fn ready_to_replace(input: &Path, index: usize, a: &Archive, o: &Options, ides: &Ides) -> Result<Ready> {
+    let name = file_name(input);
+    let mut data = read_file(input)?;
+    let mut r = Ready::default();
+    let renumbered = if let Some((bytes, warnings)) = ides.renumbered_ipl(&name, &data)? {
+        r.lines.extend(warnings.iter().map(|w| format!("WARNING {name}: {w}")));
+        data = bytes;
+        true
+    } else {
+        false
+    };
+    if o.target.target.is_some() {
+        // COL, IFP and IPL are adapted to the entry they replace.
+        let adapted = gtacore::import::adapt::adapt_for_entry(&name, &data, &img::exact_bytes(&a.entries[index]));
+        if !adapted.action.is_empty() {
+            r.lines.push(format!("  {name}: {}", adapted.action));
+        }
+        r.lines.extend(adapted.warnings.iter().map(|w| format!("WARNING {name}: {w}")));
+        let problems: Vec<&String> = adapted.problems.iter().filter(|p| !(renumbered && p.starts_with("map placement differs"))).collect();
+        r.lines.extend(problems.iter().map(|p| format!("{} {name}: {p}", if o.force { "WARNING" } else { "ERROR" })));
+        if !problems.is_empty() && !o.force {
+            return Ok(r);
+        }
+        data = adapted.data;
+    }
+    if prepare_file(&name, &mut data, &o.target, &mut r.lines) && check_for_archive(&name, &data, o.force, o.allow_structure, a, Some(index), &mut r.lines) {
+        r.data = Some(data);
+    }
+    Ok(r)
+}
+
+// Lower-case name -> the first entry of that name.
+fn index_of_names<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<String, usize> {
+    let mut index = HashMap::new();
+    for (i, name) in names.enumerate() {
+        index.entry(lower(name)).or_insert(i);
+    }
+    index
+}
+
 pub fn replace(archive: &Path, out: &Path, files: &[String], o: &Options) -> Result<u8> {
     let mut a = Archive::load(archive)?;
+    let index = index_of_names(a.entries.iter().map(|e| e.name.as_str()));
+    let ides = Ides::new(o);
     // A folder replaces the entries it has a file for; files in it that the archive does not hold are skipped. A file
     // named on the command line must already be in the archive.
     let mut skipped = 0;
+    let mut jobs: Vec<(PathBuf, usize)> = Vec::new();
+    let mut unknown = None;
     for input in expand_inputs(files)? {
-        let from_folder = !files.iter().any(|f| Path::new(f).as_os_str() == input.as_os_str());
         let name = file_name(&input);
-        let Some(index) = a.find(&name) else {
-            if from_folder {
-                skipped += 1;
-                continue;
-            }
-            return Err(format!("'{name}' is not in the archive (use 'img add')"));
-        };
-        let mut data = read_file(&input)?;
-        let renumbered = if let Some((bytes, warnings)) = renumbered_ipl(&name, &data, o)? {
-            warnings.iter().for_each(|w| println!("WARNING {name}: {w}"));
-            data = bytes;
-            true
+        if let Some(&i) = index.get(&lower(&name)) {
+            jobs.push((input, i));
+        } else if files.iter().any(|f| Path::new(f).as_os_str() == input.as_os_str()) {
+            unknown = Some(name);
+            break;
         } else {
-            false
-        };
-        if o.target.target.is_some() {
-            // COL, IFP and IPL are adapted to the entry they replace.
-            let adapted = gtacore::import::adapt::adapt_for_entry(&name, &data, &img::exact_bytes(&a.entries[index]));
-            if !adapted.action.is_empty() {
-                println!("  {name}: {}", adapted.action);
-            }
-            for w in &adapted.warnings {
-                println!("WARNING {name}: {w}");
-            }
-            let problems: Vec<&String> = adapted.problems.iter().filter(|p| !(renumbered && p.starts_with("map placement differs"))).collect();
-            for p in &problems {
-                println!("{} {name}: {p}", if o.force { "WARNING" } else { "ERROR" });
-            }
-            if !problems.is_empty() && !o.force {
-                return Ok(1);
-            }
-            data = adapted.data;
+            skipped += 1;
         }
-        if !prepare_file(&name, &mut data, &o.target) || !check_for_archive(&name, &data, o.force, o.allow_structure, &a, Some(index)) {
-            return Ok(1);
+    }
+    let mut rest = &jobs[..];
+    while !rest.is_empty() {
+        // A second file for an entry is checked against the first one: it waits for the next round.
+        let mut taken = HashSet::new();
+        let round = rest.iter().take(par::BATCH).take_while(|j| taken.insert(j.1)).count();
+        let (now, later) = rest.split_at(round);
+        rest = later;
+        for ((input, i), ready) in now.iter().zip(par::map(now, |(input, i)| ready_to_replace(input, *i, &a, o, &ides))) {
+            let Some(data) = ready?.told() else { return Ok(1) };
+            let size = data.len();
+            a.replace(*i, data)?;
+            println!("replaced {} ({size} bytes)", file_name(input));
         }
-        let size = data.len();
-        a.replace(index, data)?;
-        println!("replaced {name} ({size} bytes)");
+    }
+    if let Some(name) = unknown {
+        return Err(format!("'{name}' is not in the archive (use 'img add')"));
     }
     if skipped > 0 {
         println!("{skipped} file(s) in the folder are not in the archive and were skipped");
     }
-    write_file(out, &a.build()?)?;
+    a.write_to(out)?;
     println!("wrote {}", out.display());
     Ok(0)
 }
@@ -225,15 +315,12 @@ pub fn add(archive: &Path, out: &Path, files: &[String], o: &Options) -> Result<
     let mut a = Archive::load(archive)?;
     for file in files {
         let name = file_name(Path::new(file));
-        let mut data = read_file(Path::new(file))?;
-        if !prepare_file(&name, &mut data, &o.target) || !check_for_archive(&name, &data, false, false, &a, None) {
-            return Ok(1);
-        }
+        let Some(data) = ready_to_add(Path::new(file), o, &a)?.told() else { return Ok(1) };
         let size = data.len();
         a.add(&name, data)?;
         println!("added {name} ({size} bytes)");
     }
-    write_file(out, &a.build()?)?;
+    a.write_to(out)?;
     println!("wrote {}", out.display());
     Ok(0)
 }
@@ -245,7 +332,7 @@ pub fn remove(archive: &Path, out: &Path, names: &[String]) -> Result<u8> {
         a.erase(index);
         println!("removed {name}");
     }
-    write_file(out, &a.build()?)?;
+    a.write_to(out)?;
     println!("wrote {}", out.display());
     Ok(0)
 }
@@ -255,42 +342,30 @@ pub fn remove(archive: &Path, out: &Path, names: &[String]) -> Result<u8> {
 /// check for the archive. One line per file: `ok|note|blocked<TAB>name<TAB>reasons`. Nothing is written.
 pub fn import_check(target: &Path, source: &Path, o: &Options) -> Result<u8> {
     let archive = Archive::load(target)?;
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    if source.is_dir() {
-        for f in files_in(source, false)? {
-            files.push((file_name(&f), read_file(&f)?));
-        }
-    } else {
-        for e in &Archive::load(source)?.entries {
-            files.push((e.name.clone(), img::exact_bytes(e)));
-        }
-    }
-    let (mut blocked, mut absent) = (0, 0);
-    for (name, data) in files {
-        let l = lower(&name);
-        if ![".dff", ".col", ".ipl", ".ifp"].iter().any(|e| l.ends_with(e)) {
-            continue;
-        }
-        let Some(index) = archive.find(&name) else {
-            absent += 1;
-            continue;
-        };
+    let files = Files::open(source, |name| [".dff", ".col", ".ipl", ".ifp"].iter().any(|e| lower(name).ends_with(e)))?;
+    let index = index_of_names(archive.entries.iter().map(|e| e.name.as_str()));
+    let known: Vec<(&str, usize, usize)> = files.names().enumerate().filter_map(|(n, name)| Some((name, n, *index.get(&lower(name))?))).collect();
+    let absent = files.names().count() - known.len();
+    let ides = Ides::new(o);
+    let check = |&(name, n, index): &(&str, usize, usize)| -> Result<(bool, String)> {
+        let l = lower(name);
+        let data = files.read(n)?;
         let entry = img::exact_bytes(&archive.entries[index]);
         let (mut data, mut notes, mut problems, mut converted) = (data, Vec::new(), Vec::new(), false);
         let mut renumbered = false;
-        match renumbered_ipl(&name, &data, o) {
+        match ides.renumbered_ipl(name, &data) {
             Ok(Some((bytes, warnings))) => (data, notes, renumbered) = (bytes, warnings, true),
             Ok(None) => {}
             Err(e) => problems.push(format!("Convert failed: {e}")),
         }
-        let adapted = gtacore::import::adapt::adapt_for_entry(&name, &data, &entry);
+        let adapted = gtacore::import::adapt::adapt_for_entry(name, &data, &entry);
         data = adapted.data;
         notes.extend(adapted.warnings);
         // The count rule exists because the ids of another game are wrong; renumbered by name they are not.
         let adapt_problems: Vec<String> = adapted.problems.into_iter().filter(|p| !(renumbered && p.starts_with("map placement differs"))).collect();
         if l.ends_with(".dff") {
             let target = if convert::classify_dff(&entry) == convert::DffKind::MobileNative { convert::Target::Mobile } else { convert::Target::Pc };
-            let conv = ops::convert_dff_for_entry(&name, &data, &entry, target, &convert::PrepareOptions::default());
+            let conv = ops::convert_dff_for_entry(name, &data, &entry, target, &convert::PrepareOptions::default());
             if conv.ok {
                 data = conv.data;
                 notes.extend(conv.warnings);
@@ -299,32 +374,48 @@ pub fn import_check(target: &Path, source: &Path, o: &Options) -> Result<u8> {
                 problems.push(format!("Convert failed: {}", conv.error));
             }
         }
-        let mut check = ops::check_for_archive(&name, &data, converted, &archive, Some(index));
+        let mut check = ops::check_for_archive(name, &data, converted, &archive, Some(index));
         problems.append(&mut check);
         problems.extend(adapt_problems);
         let (status, text) = if !problems.is_empty() {
-            blocked += 1;
             ("blocked", problems.join("; "))
         } else if !notes.is_empty() {
             ("note", notes.join("; "))
         } else {
             ("ok", String::new())
         };
-        println!("{status}\t{name}\t{text}");
+        Ok((!problems.is_empty(), format!("{status}\t{name}\t{text}")))
+    };
+    let mut blocked = 0;
+    for done in known.chunks(par::BATCH).flat_map(|b| par::map(b, check)) {
+        let (stopped, line) = done?;
+        println!("{line}");
+        blocked += usize::from(stopped);
     }
     println!("# {blocked} blocked, {absent} file(s) not in the target archive");
     Ok(0)
 }
 
-/// An IPL file with the model ids of the target game's IDE files (`--from-ide` and `--to-ide` folders); None without
-/// them or for other files (DECISIONS 120).
-fn renumbered_ipl(name: &str, data: &[u8], o: &Options) -> Result<Option<(Vec<u8>, Vec<String>)>> {
-    if !lower(name).ends_with(".ipl") || o.from_ide.is_empty() || o.to_ide.is_empty() {
-        return Ok(None);
+/// The model ids of the `--from-ide` and `--to-ide` folders, read once, for the first IPL file.
+struct Ides<'a> {
+    o: &'a Options,
+    ids: OnceLock<(BTreeMap<u32, String>, BTreeMap<String, u32>)>,
+}
+
+impl<'a> Ides<'a> {
+    fn new(o: &'a Options) -> Self {
+        Ides { o, ids: OnceLock::new() }
     }
-    let from = gtacore::import::ipl::read_ide(Path::new(&o.from_ide)).0;
-    let to = gtacore::import::ipl::read_ide(Path::new(&o.to_ide)).1;
-    gtacore::import::iplfile::convert(data, Some((&from, &to))).map(Some)
+
+    /// An IPL file with the model ids of the target game; None without the folders or for other files (DECISIONS 120).
+    fn renumbered_ipl(&self, name: &str, data: &[u8]) -> Result<Option<(Vec<u8>, Vec<String>)>> {
+        if !lower(name).ends_with(".ipl") || self.o.from_ide.is_empty() || self.o.to_ide.is_empty() {
+            return Ok(None);
+        }
+        let read = |folder: &str| gtacore::import::ipl::read_ide(Path::new(folder));
+        let (from, to) = self.ids.get_or_init(|| (read(&self.o.from_ide).0, read(&self.o.to_ide).1));
+        gtacore::import::iplfile::convert(data, Some((from, to))).map(Some)
+    }
 }
 
 /// USRDIR/mods/MODS.IMG for the EBOOT patch modsimg (DECISIONS 121): the files of `folder` (top level), each

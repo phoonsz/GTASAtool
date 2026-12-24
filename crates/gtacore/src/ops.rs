@@ -1,6 +1,7 @@
 //! Operations shared by GTASAtool and the GUI. They return their findings as data instead of printing.
 use crate::archive::img;
 use crate::model::{convert, mesh, rw};
+use crate::par;
 use crate::texture::db;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -102,6 +103,32 @@ pub fn check_entry(name: &str, data: &[u8]) -> (Check, String) {
     (Check::Ok, String::new())
 }
 
+fn entry_findings(e: &img::Entry) -> Vec<Line> {
+    let mut found = Vec::new();
+    let mut add = |severity, text| found.push(Line { severity, text });
+    if let Err(x) = img::check_name(&e.name) {
+        add(Severity::Problem, x);
+    }
+    if !is_rw_name(&e.name) {
+        return found;
+    }
+    let w = rw::check(&e.data);
+    if is_shipped_overrun(&w) {
+        let (check, why) = explain(&e.data);
+        if check != Check::Ok {
+            add(Severity::Warning, format!("{}: {why}", e.name));
+        }
+        return found;
+    }
+    for x in &w.errors {
+        add(Severity::Problem, format!("{}: {x}", e.name));
+    }
+    for x in &w.warnings {
+        add(Severity::Warning, format!("{}: {x} (inside a container; layout not fully checked)", e.name));
+    }
+    found
+}
+
 /// `GTASAtool img validate`, as data.
 pub fn validate_archive(blob: &[u8]) -> Report {
     let mut r = Report::default();
@@ -115,31 +142,12 @@ pub fn validate_archive(blob: &[u8]) -> Report {
     for w in &a.warnings {
         r.add(Severity::Warning, w.clone());
     }
-    for e in &a.entries {
-        if let Err(x) = img::check_name(&e.name) {
-            r.add(Severity::Problem, x);
-        }
-        if !is_rw_name(&e.name) {
-            continue;
-        }
-        let w = rw::check(&e.data);
-        if is_shipped_overrun(&w) {
-            let (check, why) = explain(&e.data);
-            if check != Check::Ok {
-                r.add(Severity::Warning, format!("{}: {why}", e.name));
-            }
-            continue;
-        }
-        for x in &w.errors {
-            r.add(Severity::Problem, format!("{}: {x}", e.name));
-        }
-        for x in &w.warnings {
-            r.add(Severity::Warning, format!("{}: {x} (inside a container; layout not fully checked)", e.name));
-        }
+    for line in par::map(&a.entries, entry_findings).into_iter().flatten() {
+        r.add(line.severity, line.text);
     }
-    match a.build() {
-        Ok(built) => {
-            if built != blob && !a.layout_recovered {
+    match a.builds_to(blob) {
+        Ok(same) => {
+            if !same && !a.layout_recovered {
                 r.add(Severity::Info, "rebuilding would change the archive bytes");
             }
         }
@@ -280,12 +288,14 @@ pub struct DffBatchItem {
     pub data: Vec<u8>,
 }
 
+pub fn convert_dff(name: &str, bytes: &[u8], target: convert::Target, prepare: &convert::PrepareOptions) -> DffBatchItem {
+    let p = convert::prepare_for_target(name, bytes, target, *prepare);
+    DffBatchItem { name: name.to_string(), ok: p.ok, action: p.action, error: p.error, warnings: p.warnings, data: p.data }
+}
+
 /// Converts every DFF for the target. A failure is reported on its item and does not stop the batch.
 pub fn convert_dff_batch(files: &[(String, Vec<u8>)], target: convert::Target, prepare: &convert::PrepareOptions) -> Vec<DffBatchItem> {
-    crate::par::map(files, |(name, bytes)| {
-        let p = convert::prepare_for_target(name, bytes, target, *prepare);
-        DffBatchItem { name: name.clone(), ok: p.ok, action: p.action, error: p.error, warnings: p.warnings, data: p.data }
-    })
+    par::map(files, |(name, bytes)| convert_dff(name, bytes, target, prepare))
 }
 
 /// One file of an IMG built by build_img_from_files.

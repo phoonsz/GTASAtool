@@ -1,7 +1,6 @@
 //! The rw, dff and txd commands.
 use crate::common::*;
 use crate::{Options, TargetOptions};
-use gtacore::archive::img::{self, Archive};
 use gtacore::model::{convert, mesh, rw};
 use gtacore::texture::{imageio, lookup, txd};
 use gtacore::{ops, par, Result};
@@ -201,28 +200,15 @@ pub fn convert_file(input: &Path, out: &Path, to_mobile: bool) -> Result<u8> {
     Ok(0)
 }
 
-fn is_safe_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains(['/', '\\', ':']) && name != "." && name != ".."
-}
-
 /// The textures of every TXD in an IMG (or of one .txd file) written as PNG: OUTDIR/<txd>/<texture>.png.
 pub fn txd_export(source: &Path, outdir: &Path, txd_names: &[String]) -> Result<u8> {
     let wanted = |s: &str| txd_names.is_empty() || txd_names.iter().any(|w| w.eq_ignore_ascii_case(s));
-    let mut dicts: Vec<(String, Vec<u8>)> = Vec::new();
-    if extension(source) == ".txd" {
-        dicts.push((stem(source), read_file(source)?));
-    } else {
-        for e in &Archive::load(source)?.entries {
-            let Some((name, ext)) = e.name.rsplit_once('.') else { continue };
-            if ext.eq_ignore_ascii_case("txd") && wanted(name) {
-                dicts.push((name.to_string(), img::exact_bytes(e)));
-            }
-        }
-    }
+    let dicts = Files::dictionaries(source, wanted)?;
+    let names: Vec<(usize, &str)> = dicts.names().map(entry_stem).enumerate().collect();
     let (mut written, mut skipped) = (0, 0);
     // One dictionary: its number of pictures, or why it cannot be read.
-    let export = |name: &str, bytes: &[u8]| -> Result<std::result::Result<usize, String>> {
-        let dict = match txd::read(bytes) {
+    let export = |&(i, name): &(usize, &str)| -> Result<std::result::Result<usize, String>> {
+        let dict = match txd::read(&dicts.read(i)?) {
             Ok(d) => d,
             Err(e) => return Ok(Err(e)),
         };
@@ -242,19 +228,12 @@ pub fn txd_export(source: &Path, outdir: &Path, txd_names: &[String]) -> Result<
         Ok(Ok(n))
     };
     // Dictionaries of one name write into one folder: those stay on one thread, in their order.
-    let mut folders: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
-    for (i, (name, _)) in dicts.iter().enumerate() {
-        folders.entry(lower(name)).or_default().push(i);
-    }
-    let folders: Vec<Vec<usize>> = folders.into_values().collect();
-    let done = par::map(&folders, |same| same.iter().map(|&i| (i, export(&dicts[i].0, &dicts[i].1))).collect::<Vec<_>>());
-    let mut done: Vec<_> = done.into_iter().flatten().collect();
-    done.sort_by_key(|d| d.0);
-    for (i, result) in done {
+    let done = par::map_by(&names, |(_, name)| par::file_key(name), export);
+    for ((_, name), result) in names.iter().zip(done) {
         match result? {
             Ok(n) => written += n,
             Err(e) => {
-                println!("SKIPPED {}.txd: {e}", dicts[i].0);
+                println!("SKIPPED {name}.txd: {e}");
                 skipped += 1;
             }
         }
@@ -267,24 +246,21 @@ pub fn txd_export(source: &Path, outdir: &Path, txd_names: &[String]) -> Result<
 pub fn batch(source: &Path, outdir: &Path, names: &[String], t: &TargetOptions) -> Result<u8> {
     let Some(target) = t.target else { return Err("dff batch needs --target pc|mobile".into()) };
     let wanted = |n: &str| names.is_empty() || names.iter().any(|w| w.eq_ignore_ascii_case(n));
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    if source.is_dir() {
-        for f in files_in(source, false)? {
-            let name = file_name(&f);
-            if extension(&f) == ".dff" && wanted(&name) {
-                files.push((name, read_file(&f)?));
-            }
-        }
-    } else {
-        for e in &Archive::load(source)?.entries {
-            if lower(&e.name).ends_with(".dff") && wanted(&e.name) {
-                files.push((e.name.clone(), img::exact_bytes(e)));
-            }
-        }
-    }
+    let files = Files::open(source, |n| lower(n).ends_with(".dff") && wanted(n))?;
     create_dirs(outdir)?;
+    // Converted and written on one thread; what comes back holds no data.
+    let convert = |&i: &usize| -> Result<ops::DffBatchItem> {
+        let name = files.name(i);
+        let mut r = ops::convert_dff(name, &files.read(i)?, target, &t.prepare);
+        if r.ok && is_safe_name(name) {
+            write_file(&outdir.join(name), &std::mem::take(&mut r.data))?;
+        }
+        Ok(r)
+    };
     let (mut written, mut failed) = (0, 0);
-    for r in files.chunks(par::BATCH).flat_map(|b| ops::convert_dff_batch(b, target, &t.prepare)) {
+    let places: Vec<usize> = (0..files.len()).collect();
+    for r in places.chunks(4 * par::BATCH).flat_map(|b| par::map_by(b, |&i| par::file_key(files.name(i)), convert)) {
+        let r = r?;
         for w in &r.warnings {
             println!("WARNING {}: {w}", r.name);
         }
@@ -296,7 +272,6 @@ pub fn batch(source: &Path, outdir: &Path, names: &[String], t: &TargetOptions) 
         if !is_safe_name(&r.name) {
             return Err(format!("unsafe entry name '{}'", r.name));
         }
-        write_file(&outdir.join(&r.name), &r.data)?;
         println!("{:<28} {}", r.name, r.action);
         written += 1;
     }

@@ -79,6 +79,20 @@ struct Batch {
     verts: Vec<Vert>,
     /// The vertex must not complete a triangle.
     skip: Vec<bool>,
+    /// Weights (and bones) that came before the positions they belong to.
+    early: Vec<([f32; 4], [u8; 4])>,
+}
+
+// The bone is kept in the low bits of each weight: (bone + 1) * 4.
+fn weights(e: &[u8]) -> ([f32; 4], [u8; 4]) {
+    let (mut weight, mut bone) = ([0.0; 4], [0; 4]);
+    for c in 0..4 {
+        let bits = crate::rd32(e, 4 * c);
+        let slot = (bits & 0x3FF) >> 2;
+        bone[c] = slot.saturating_sub(1) as u8;
+        weight[c] = if slot == 0 { 0.0 } else { f32::from_bits(bits & !0x3FF) };
+    }
+    (weight, bone)
 }
 
 fn i16_at(b: &[u8], o: usize) -> f32 {
@@ -88,7 +102,7 @@ fn f32_at(b: &[u8], o: usize) -> f32 {
     f32::from_bits(crate::rd32(b, o))
 }
 
-// One UNPACK block. A position block opens a batch; the other streams fill the open one. Blocks are padded to
+// One UNPACK block. A position block opens a batch; the other streams fill the open one (weights may come first). Blocks are padded to
 // whole quadwords, so extra elements past the batch are ignored.
 fn unpack(batch: &mut Batch, vif: u32, data: &[u8], prelit: bool, skinned: bool) -> Result<()> {
     let (cmd, num, imm) = (vif >> 24, ((vif >> 16) & 0xFF) as usize, vif & 0xFFFF);
@@ -116,6 +130,9 @@ fn unpack(batch: &mut Batch, vif: u32, data: &[u8], prelit: bool, skinned: bool)
                 };
                 batch.verts.push(v);
                 batch.skip.push(flag & 0x8000 != 0);
+            }
+            for (v, w) in batch.verts.iter_mut().zip(std::mem::take(&mut batch.early)) {
+                (v.weight, v.bone) = w;
             }
         }
         (0x64, 0x8001) => {
@@ -172,14 +189,12 @@ fn unpack(batch: &mut Batch, vif: u32, data: &[u8], prelit: bool, skinned: bool)
             }
         }
         (0x6C, 0x8001 | 0x8003 | 0x8004) => {
+            // The float form sends the weights first (a REF tag), then the positions inline (DECISIONS 129).
+            if batch.verts.is_empty() {
+                batch.early = elements(16)?.map(weights).collect();
+            }
             for (v, e) in batch.verts.iter_mut().zip(elements(16)?) {
-                // The bone is kept in the low bits of each weight: (bone + 1) * 4.
-                for c in 0..4 {
-                    let bits = crate::rd32(e, 4 * c);
-                    let slot = (bits & 0x3FF) >> 2;
-                    v.bone[c] = slot.saturating_sub(1) as u8;
-                    v.weight[c] = if slot == 0 { 0.0 } else { f32::from_bits(bits & !0x3FF) };
-                }
+                (v.weight, v.bone) = weights(e);
             }
         }
         _ => return Err(format!("unknown VIF block 0x{vif:08X}")),
@@ -448,7 +463,9 @@ fn geometry(d: &[u8], body: usize, end: usize) -> Result<Out> {
     for &(kind, start, _, stop) in &plugins {
         match kind {
             0x50E | 0x510 | 0x116 | 0x134 => {} // rebuilt above, or PS2 only
-            0x253F2F9 => has_night = true,
+            // The PS2 draws skinned models with one set of colours, never the night ones; kept, they would send the model
+            // to the PS3's building pipeline, which has no skinned shader (DECISIONS 129).
+            0x253F2F9 => has_night = skin.is_none(),
             _ => {
                 let at = e.len();
                 e.extend_from_slice(&d[start..stop]);
@@ -481,8 +498,19 @@ pub struct Converted {
 /// PS2 ids of CCustomBuildingPipeline in an atomic's Right To Render plugin (0x1F: 0x131, id); PS2 EE 0x4c03f0.
 const PS2_BUILDING_PIPES: [u32; 5] = [0x53F20080, 0x53F20082, 0x53F2008C, 0x53F2008E, 0x53F20090];
 /// The PC and mobile games' pipeline plugin and their CCustomBuildingPipeline id (DECISIONS 125).
-const PIPELINE_PLUGIN: u32 = 0x253F2F3;
-const BUILDING_PIPE: u32 = 0x53F2009C;
+pub(super) const PIPELINE_PLUGIN: u32 = 0x253F2F3;
+pub(super) const BUILDING_PIPE: u32 = 0x53F2009C;
+
+/// For each atomic of a PS2 model: whether a building pipeline draws it (its Right To Render plugin).
+pub fn building_atomics(d: &[u8]) -> Vec<bool> {
+    let Some((_, body, end)) = find(&children(d, 0, d.len()), 0x10) else { return Vec::new() };
+    let is_building = |a: usize, b: usize| {
+        let (_, x, y) = find(&children(d, a, b), 0x03)?;
+        let (_, rtr, rtr_end) = find(&children(d, x, y), 0x1F)?;
+        Some(rtr_end - rtr >= 8 && u32_at(d, rtr).ok()? == 0x131 && PS2_BUILDING_PIPES.contains(&u32_at(d, rtr + 4).ok()?))
+    };
+    children(d, body, end).into_iter().filter(|c| c.0 == 0x14).map(|c| is_building(c.2, c.3).unwrap_or(false)).collect()
+}
 
 /// The atomic body with the PC/mobile building pipeline plugin added, when the PS2 draws it with its building
 /// pipeline and the atomic has no pipeline plugin yet (DECISIONS 125). None: keep the atomic as it is.

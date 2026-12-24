@@ -108,6 +108,7 @@ pub(super) fn read(d: &[u8], p: usize, end: usize) -> Result<Texture> {
         has_alpha,
         d3d_format: 21, // reported as the 8888 it is decoded to
         raster_flags: format,
+        first_level: 0..0,
     })
 }
 

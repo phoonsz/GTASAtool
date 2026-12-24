@@ -43,9 +43,12 @@ GTASAtool game limits  USRDIR [--mapcache]   game + mods against the PS3 tables,
 GTASAtool game build   USRDIR LIST OUT [--mapcache]   a mods folder made from scratch from a list of mods
 GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...               change the texture names a model asks for
 GTASAtool dff rename-list LIST                                 the same for many models: lines of IN.dff, OUT.dff, OLD=NEW... (tabs)
-GTASAtool img prelit   PS3.img OUT.img PS2.img...              the PS2 vertex colours (day and night) put into the PS3 map models
+GTASAtool img prelit   PS3.img OUT.img PS2.img... [--brightened LIST]   the PS2 vertex light (day and night) in the PS3 map models
+GTASAtool img uv       PS3.img OUT.img PC.img                  the PC's texture positions, rounded and not cut off, in the PS3 models
+GTASAtool img pipes    PS3.img OUT.img PS2.img... [--animated] PS3 models the PS2 draws as buildings marked as buildings
 GTASAtool dat import   FILE.dat IN.csv OUT.dat                 apply the edited csv (empty line number adds a row, -N deletes)
 GTASAtool texdb compare  DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv   TXD textures against the database
+GTASAtool texdb take     DATABASE.txt PC.img OUTDIR [--rows LIST]   the PC's own compressed textures, stored as they are
 GTASAtool texdb list     DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]
 GTASAtool texdb validate DATABASE.txt
 GTASAtool texdb export   DATABASE.txt OUTDIR [NAME...]          png per texture (windows)

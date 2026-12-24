@@ -70,14 +70,14 @@ pub(super) fn scan_dat_offsets(path: &Path, dat_size: u32, entries: &[TextureEnt
     Ok(offsets)
 }
 
-pub(super) fn read_header(p: &PlatformInfo, original_index: usize) -> Result<RecordHeader> {
+/// `f`: the platform's DAT, opened by the caller for as many records as it reads.
+pub(super) fn read_header(f: &mut fs::File, p: &PlatformInfo, original_index: usize) -> Result<RecordHeader> {
     let off = *p.offsets.get(original_index).ok_or("Invalid original texture index")?;
     if off < 0 {
         return Err("Affiliate texture has no DAT record".into());
     }
-    let mut f = open_dat(&p.dat_path)?;
     let mut b = [0u8; 16];
-    if !read_exact_at(&mut f, off as u64, &mut b) {
+    if !read_exact_at(f, off as u64, &mut b) {
         return Err("Truncated DAT header".into());
     }
     let e = p.endian;
@@ -105,7 +105,8 @@ pub(super) fn record_span(p: &PlatformInfo, i: usize) -> Result<u64> {
 
 /// The record's header, size and first-mip payload (RLE undone), before any pixel decoding.
 pub(super) fn read_first_mip(p: &PlatformInfo, original_index: usize, name: &str) -> Result<(RecordHeader, u32, u32, Vec<u8>)> {
-    let h = read_header(p, original_index)?;
+    let mut f = open_dat(&p.dat_path)?;
+    let h = read_header(&mut f, p, original_index)?;
     let off = p.offsets[original_index] as u64;
     let w = u32::from(h.width);
     // PS3 stores 2 * height with the mip flag in the low bit; other platforms store the height with the mip flag in
@@ -126,7 +127,6 @@ pub(super) fn read_first_mip(p: &PlatformInfo, original_index: usize, name: &str
     if w > 8192 || hh > 8192 {
         return Err(format!("Texture is implausibly large ({w}x{hh}): {name}"));
     }
-    let mut f = open_dat(&p.dat_path)?;
     let length = f.metadata().map(|m| m.len()).unwrap_or(0);
     let truncated = || format!("Truncated DAT record: {name}");
     if off + 12 + u64::from(h.stored_size) > length {
@@ -151,7 +151,8 @@ pub(super) fn read_first_mip(p: &PlatformInfo, original_index: usize, name: &str
     Ok((h, w, hh, encoded))
 }
 
-pub(super) fn decode_record(p: &PlatformInfo, original_index: usize, name: &str) -> Result<ImageRGBA> {
+/// The picture and its encoding.
+pub(super) fn decode_record(p: &PlatformInfo, original_index: usize, name: &str) -> Result<(ImageRGBA, u16)> {
     let (h, w, hh, mut encoded) = read_first_mip(p, original_index, name)?;
     let unsupported = || format!("Preview decoder does not support encoding {}", encoding_name(h.encoding));
     // Xbox 360 texel data is stored with every 16-bit word byte-swapped. RGBA8888 is unverified and not swapped.
@@ -160,7 +161,7 @@ pub(super) fn decode_record(p: &PlatformInfo, original_index: usize, name: &str)
         swap_texel_words(&mut encoded);
     }
     let texel = if xbox { Endian::Little } else { p.endian };
-    match h.encoding {
+    let image = match h.encoding {
         ENC_RGBA8888 => Ok(ImageRGBA { width: w, height: hh, pixels: encoded }),
         ENC_RGB565 => decode_565(&encoded, w, hh, texel),
         ENC_RGBA4444 => decode_4444(&encoded, w, hh, texel),
@@ -177,7 +178,8 @@ pub(super) fn decode_record(p: &PlatformInfo, original_index: usize, name: &str)
         ENC_PVRTC4_RGBA => decode_pvrtc(&encoded, w, hh, true),
         ENC_PVRTC2_RGB => decode_pvrtc(&encoded, w, hh, false),
         _ => Err(unsupported()),
-    }
+    };
+    Ok((image?, h.encoding))
 }
 
 pub(super) fn swap_texel_words(data: &mut [u8]) {

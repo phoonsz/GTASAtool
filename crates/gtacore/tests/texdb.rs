@@ -944,6 +944,173 @@ fn ps3_import_puts_a_txd_picture_on_the_row_its_affiliate_points_to() {
 }
 
 #[test]
+fn ps3_import_spells_a_txd_row_as_the_ide_does() {
+    // DECISIONS 130: the game looks for NAME_<txd> with the TXD's name as the first IDE line writes it, case-sensitive.
+    // A row in another case is never read, so the picture must not go there.
+    let root = temp("ps3_import_txd_case");
+    let usrdir = root.join("USRDIR");
+    let dir = usrdir.join("texdb/gta3");
+    let grey = ImageRGBA { width: 2, height: 1, pixels: vec![128; 8] };
+    write_database(&dir, "gta3", "ps3", &[("wall", grey.clone()), ("brick", grey.clone()), ("wall_gap", grey)], true);
+    fs::write(
+        dir.join("gta3.txt"),
+        "\"wall\" width=2 height=1 hassibling=1\r\n\"brick\" width=2 height=1\r\n\"wall_gap\" width=2 height=1\r\n\
+         \"wall_GAP\" \"affiliate=brick\"\r\n",
+    )
+    .unwrap();
+    append(dir.join("gta3.ps3.toc"), &[0xFF; 4]);
+    let mut archive = gtacore::archive::img::Archive::default();
+    let mut clump = rw(0x10, &[]);
+    clump.resize(2048, 0);
+    archive.add("a.dff", clump).unwrap();
+    fs::write(usrdir.join("texdb/gta3.img"), archive.build().unwrap()).unwrap();
+    fs::create_dir_all(usrdir.join("data/maps")).unwrap();
+    fs::write(usrdir.join("data/gta.dat"), "IDE DATA\\MAPS\\A.IDE\r\n").unwrap();
+    fs::write(usrdir.join("data/maps/a.ide"), "objs\n1, shop, GAP, 100, 0\n2, shop2, gap, 100, 0\n3, bar, BarX, 100, 0\nend\ntxdp\nCafe, bar\nend\n").unwrap();
+    let colours = [("aaa", 250u8), ("aab", 250), ("bar", 60), ("brk", 200), ("cafe", 30), ("gap", 90)];
+    for (txd, v) in colours {
+        let name = if txd == "brk" { "brick" } else { "wall" };
+        fs::write(root.join(format!("{txd}.txd")), pc_txd(name, [v, v, v, 255, v, v, v, 255])).unwrap();
+    }
+    fs::remove_file(root.join("bar.txd")).unwrap();
+    fs::write(root.join("barx.txd"), pc_txd("wall", [60, 60, 60, 255, 60, 60, 60, 255])).unwrap();
+    let files: Vec<_> = ["aaa", "aab", "barx", "brk", "cafe", "gap"].iter().map(|t| root.join(format!("{t}.txd"))).collect();
+    let plan = gtacore::import::ps3::plan(&usrdir, &files, false, false).unwrap();
+    gtacore::import::ps3::apply(&plan).unwrap();
+    let db = TextureDatabase::open(&dir.join("gta3.txt")).unwrap();
+    let pixel = |name: &str| db.decode(db.find_by_name(name).unwrap_or_else(|| panic!("{name}: {}", plan.report()))).unwrap().pixels[0];
+    assert_eq!(pixel("wall"), 250);
+    assert_eq!(pixel("wall_BarX"), 60); // objs
+    assert_eq!(pixel("wall_Cafe"), 30); // txdp
+    // The game's lowercase row stays as it was; the row it reads, an affiliate of brick, gives the TXD's picture.
+    assert_eq!(pixel("wall_gap"), 128);
+    let read = db.find_by_name("wall_GAP").unwrap();
+    let shown = if db.is_affiliate(read) { db.affiliate_root_of(read).unwrap() } else { read };
+    assert_eq!(db.decode(shown).unwrap().pixels[0], 90);
+    assert!(db.find_by_name("wall_barx").is_none() && db.find_by_name("wall_cafe").is_none());
+}
+
+#[test]
+fn ps3_import_gives_every_txd_the_row_the_game_reads() {
+    // DECISIONS 130: a whole map with a row shared by several TXDs, a NAME_<txd> row whose NAME lacks hassibling, a mark
+    // on the row NAME points to, and a name held in two spellings. Each TXD must end with its own picture.
+    let root = temp("ps3_import_rows_read");
+    let usrdir = root.join("USRDIR");
+    let dir = usrdir.join("texdb/gta3");
+    let grey = ImageRGBA { width: 2, height: 1, pixels: vec![128; 8] };
+    let rows = ["wall", "wall_own", "wire", "other", "ivy_leaf", "blockLOD", "blocklod"];
+    write_database(&dir, "gta3", "ps3", &rows.map(|n| (n, grey.clone())), true);
+    let mut text: String = rows.iter().map(|n| format!("\"{n}\" width=2 height=1\r\n")).collect();
+    text = text.replace("\"wall\" width=2 height=1", "\"wall\" width=2 height=1 hassibling=1");
+    text = text.replace("\"ivy_leaf\" width=2 height=1", "\"ivy_leaf\" width=2 height=1 hassibling=1");
+    text += "\"wall_two\" \"affiliate=wall_own\"\r\n\"wall_three\" \"affiliate=wall_own\"\r\n\"wire_pole\" \"affiliate=other\"\r\n";
+    text += "\"ivy\" \"affiliate=ivy_leaf\"\r\n\"ivy_hotel\" \"affiliate=ivy_leaf\"\r\n";
+    fs::write(dir.join("gta3.txt"), text).unwrap();
+    append(dir.join("gta3.ps3.toc"), &[0xFF; 20]);
+    let mut archive = gtacore::archive::img::Archive::default();
+    let mut clump = rw(0x10, &[]);
+    clump.resize(2048, 0);
+    archive.add("a.dff", clump).unwrap();
+    fs::write(usrdir.join("texdb/gta3.img"), archive.build().unwrap()).unwrap();
+    let sources = [
+        ("own", "wall", 10u8), ("two", "wall", 20), ("three", "wall", 20), // two TXDs against the owner of wall_own
+        ("yard", "wire", 30), ("pole", "wire", 40), ("shed", "other", 45), // wire_pole is there, wire is not marked
+        ("leaf", "ivy", 50), ("hotel", "ivy", 60), ("street", "ivy", 70), ("park", "ivy", 70), // the mark is on ivy_leaf
+        ("far1", "blocklod", 80), ("far2", "blocklod", 90), // blockLOD and blocklod
+    ];
+    let mut files = Vec::new();
+    for (txd, name, v) in sources {
+        files.push(root.join(format!("{txd}.txd")));
+        fs::write(files.last().unwrap(), pc_txd(name, [v, v, v, 255, v, v, v, 255])).unwrap();
+    }
+    let plan = gtacore::import::ps3::plan_full(&usrdir, &files, false, false, true, false, Default::default()).unwrap();
+    gtacore::import::ps3::apply(&plan).unwrap();
+    let db = TextureDatabase::open(&dir.join("gta3.txt")).unwrap();
+    // GetTexture (PS3 0x81ef0): NAME, then NAME_<txd> when a row on the way to NAME's picture has hassibling.
+    let entry = |name: &str, sibling: &mut bool| {
+        let mut row = db.find_by_name(name)?;
+        loop {
+            *sibling |= db.property_of(row, "hassibling").is_some();
+            match db.affiliate_target_of(row) {
+                Some(next) => row = next,
+                None => return Some(row),
+            }
+        }
+    };
+    let read = |name: &str, txd: &str| {
+        let mut sibling = false;
+        let base = entry(name, &mut sibling);
+        let own = if sibling { entry(&format!("{name}_{txd}"), &mut sibling) } else { None };
+        db.decode(own.or(base).unwrap()).unwrap().pixels[0]
+    };
+    for (txd, name, v) in sources {
+        let spellings: &[&str] = if name == "blocklod" { &["blocklod", "blockLOD"] } else { &[name] };
+        for name in spellings {
+            assert_eq!(read(name, txd), v, "{name} of {txd}.txd\n{}", plan.report());
+        }
+    }
+}
+
+/// A PC model of one triangle with one material that asks for `texture`; `size` is its side.
+fn pc_dff(texture: &str, size: f32) -> Vec<u8> {
+    let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let floats = |w: &[f32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let string = |t: &str| {
+        let mut b = t.as_bytes().to_vec();
+        b.resize(t.len() / 4 * 4 + 4, 0);
+        rw(2, &b)
+    };
+    let texture = rw(6, &[rw(1, &words(&[0x1106])), string(texture), string(""), rw(3, &[])].concat());
+    let material = rw(7, &[rw(1, &[words(&[0, 0xFFFF_FFFF, 0, 1]), floats(&[1.0, 1.0, 1.0])].concat()), texture, rw(3, &[])].concat());
+    let materials = rw(8, &[rw(1, &words(&[1, u32::MAX])), material].concat());
+    let mut body = words(&[0x0001_0006, 1, 3, 1]); // positions + UV
+    body.extend(floats(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]));
+    body.extend([1u16, 0, 0, 2].iter().flat_map(|x| x.to_le_bytes()));
+    body.extend(floats(&[0.0, 0.0, 0.0, 2.0]));
+    body.extend(words(&[1, 0]));
+    body.extend(floats(&[0.0, 0.0, 0.0, size, 0.0, 0.0, 0.0, size, 0.0]));
+    let geometry = rw(15, &[rw(1, &body), materials, rw(3, &[])].concat());
+    let mut frame = words(&[1]);
+    frame.extend(floats(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]));
+    frame.extend(words(&[u32::MAX, 0]));
+    let frames = rw(14, &[rw(1, &frame), rw(3, &[])].concat());
+    let atomic = rw(20, &[rw(1, &words(&[0, 0, 5, 0])), rw(3, &[])].concat());
+    let geometries = rw(26, &[rw(1, &words(&[1])), geometry].concat());
+    rw(16, &[rw(1, &words(&[1, 0, 0])), frames, geometries, atomic, rw(3, &[])].concat())
+}
+
+#[test]
+fn ps3_import_gives_a_txd_the_picture_of_its_parent() {
+    // DECISIONS 130: the PS2 shows the parent TXD's texture (txdp) where the model's own TXD has none.
+    let root = temp("ps3_import_parent");
+    let usrdir = root.join("USRDIR");
+    let dir = usrdir.join("texdb/gta3");
+    let grey = ImageRGBA { width: 2, height: 1, pixels: vec![128; 8] };
+    write_database(&dir, "gta3", "ps3", &[("roof", grey)], true);
+    let mut archive = gtacore::archive::img::Archive::default();
+    archive.add("house.dff", pc_dff("roof", 1.0)).unwrap();
+    fs::write(usrdir.join("texdb/gta3.img"), archive.build().unwrap()).unwrap();
+    let source = root.join("source/data");
+    fs::create_dir_all(usrdir.join("data/maps")).unwrap();
+    fs::create_dir_all(source.join("maps")).unwrap();
+    fs::write(usrdir.join("data/gta.dat"), "IDE DATA\\MAPS\\A.IDE\r\n").unwrap();
+    let ide = "objs\n1, house, House_t, 100, 0\nend\ntxdp\nHouse_t, generic\nend\n";
+    fs::write(usrdir.join("data/maps/a.ide"), ide).unwrap();
+    fs::write(source.join("maps/a.ide"), ide).unwrap();
+    let mut files = vec![source.join("maps/a.ide"), root.join("source/house.dff")];
+    fs::write(&files[1], pc_dff("roof", 2.0)).unwrap();
+    for (txd, v) in [("one", 10u8), ("two", 10), ("three", 10), ("generic", 90)] {
+        files.push(root.join(format!("{txd}.txd")));
+        fs::write(files.last().unwrap(), pc_txd("roof", [v, v, v, 255, v, v, v, 255])).unwrap();
+    }
+    let plan = gtacore::import::ps3::plan_full(&usrdir, &files, false, false, true, false, Default::default()).unwrap();
+    gtacore::import::ps3::apply(&plan).unwrap();
+    let db = TextureDatabase::open(&dir.join("gta3.txt")).unwrap();
+    let pixel = |name: &str| db.decode(db.find_by_name(name).unwrap_or_else(|| panic!("{name}: {}", plan.report()))).unwrap().pixels[0];
+    assert_eq!([pixel("roof"), pixel("roof_generic"), pixel("roof_House_t")], [10, 90, 90]);
+}
+
+#[test]
 fn ps3_import_of_a_new_txd_keeps_the_game_picture_of_a_shared_name() {
     // DECISIONS 109: a new map's TXD with a texture name the game uses gets NAME_<txd>; the game's row stays.
     let root = temp("ps3_import_new_txd");

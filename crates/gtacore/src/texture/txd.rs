@@ -13,6 +13,8 @@ pub struct Texture {
     /// As stored in the file.
     pub d3d_format: u32,
     pub raster_flags: u32,
+    /// Where the first level's data is in the file (PC textures).
+    pub first_level: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -108,12 +110,7 @@ fn decode_dxt(data: &[u8], w: usize, h: usize, kind: u8) -> Result<ImageRGBA> {
                 }
             }
         }
-        for i in 0..16 {
-            let (x, y) = (bx * 4 + (i & 3), by * 4 + (i >> 2));
-            if x < w && y < h {
-                img.pixels[(y * w + x) * 4..][..4].copy_from_slice(&[rgb[i][0], rgb[i][1], rgb[i][2], a[i]]);
-            }
-        }
+        super::codec::put_block(&mut img, bx * 4, by * 4, &std::array::from_fn(|i| [rgb[i][0], rgb[i][1], rgb[i][2], a[i]]));
     }
     Ok(img)
 }
@@ -203,6 +200,7 @@ pub fn read(d: &[u8]) -> Result<Dictionary> {
             return Err(format!("pixel data of '{}' runs past its chunk", tex.name));
         }
         let s = &d[data0..data0 + size0];
+        tex.first_level = data0..data0 + size0;
         let f = tex.d3d_format;
         let n = w * h;
         let name = tex.name.clone();

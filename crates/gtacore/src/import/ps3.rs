@@ -27,6 +27,9 @@ struct Database {
     name: &'static str,
     data: TextureDatabase,
     rows: BTreeMap<String, usize>,
+    /// Names the database holds in more than one spelling (BLOCKlod, BLOCKLOD): all their rows. A model reads the one
+    /// spelled as it writes the name (DECISIONS 130).
+    spelled: BTreeMap<String, Vec<usize>>,
     changed: usize,
 }
 
@@ -316,6 +319,56 @@ pub(crate) fn ide_texts(usrdir: &Path, out: &mut Vec<(PathBuf, String)>) {
     }
 }
 
+/// What the IDE files say about the TXDs, all names in lower case but the spellings.
+#[derive(Default)]
+struct TxdNames {
+    /// TXD -> its name as the game stores it.
+    spelled: BTreeMap<String, String>,
+    /// TXD -> the TXD it borrows textures from (txdp).
+    parent: BTreeMap<String, String>,
+    /// Model -> its TXD.
+    of_model: BTreeMap<String, String>,
+}
+
+/// The name the game stores for a TXD is that of the first IDE line that names it (AddTxdSlot copies it as
+/// written), `files` being what the import writes over the IDE files. NAME_<txd> is looked up with that
+/// spelling, and the lookup is case-sensitive (DECISIONS 130).
+fn txd_names(usrdir: &Path, files: &[(PathBuf, Vec<u8>)]) -> TxdNames {
+    let mut texts = Vec::new();
+    ide_texts(usrdir, &mut texts);
+    let mut names = TxdNames::default();
+    for (path, old) in &texts {
+        let text = files.iter().rev().find(|(p, _)| p == path).map_or(old.clone().into(), |(_, b)| String::from_utf8_lossy(b));
+        let mut section = String::new();
+        for line in text.lines() {
+            let words: Vec<&str> = line.split('#').next().unwrap_or("").split([',', ' ', '\t', '\r']).filter(|w| !w.is_empty()).collect();
+            if let [word] = words[..] {
+                section = lower(word);
+                continue;
+            }
+            let txds: &[&str] = match section.as_str() {
+                "objs" | "tobj" | "anim" | "weap" | "hier" | "cars" | "peds" => {
+                    if let [_, model, txd, ..] = words[..] {
+                        names.of_model.entry(lower(model)).or_insert_with(|| lower(txd));
+                    }
+                    words.get(2..3).unwrap_or(&[])
+                }
+                "txdp" => {
+                    if let [txd, parent, ..] = words[..] {
+                        names.parent.insert(lower(txd), lower(parent));
+                    }
+                    words.get(..2).unwrap_or(&[])
+                }
+                _ => &[],
+            };
+            for t in txds {
+                names.spelled.entry(lower(t)).or_insert_with(|| t.to_string());
+            }
+        }
+    }
+    names
+}
+
 /// The whole map of the source game (`whole_map`): its text IDE and IPL files and the loose data below its DATA folder
 /// are translated to the game's numbering (`import::mapfiles`, DECISIONS 103) and written to the game's files of the
 /// same path; archive entries the game lacks are added; binary IPLs take the same numbering; the PS2 pictures replace
@@ -438,7 +491,12 @@ pub fn plan_full(
         if txt.is_file() {
             let data = TextureDatabase::open(&txt)?;
             let rows = data.entries.iter().enumerate().rev().filter(|(_, e)| !e.deleted).map(|(i, e)| (lower(&e.name), i)).collect();
-            plan.databases.push(Database { name: database, data, rows, changed: 0 });
+            let mut spelled: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (i, e) in data.entries.iter().enumerate().filter(|(_, e)| !e.deleted) {
+                spelled.entry(lower(&e.name)).or_default().push(i);
+            }
+            spelled.retain(|_, r| r.len() > 1);
+            plan.databases.push(Database { name: database, data, rows, spelled, changed: 0 });
         }
     }
     if plan.archives.is_empty() || plan.databases.is_empty() {
@@ -449,11 +507,12 @@ pub fn plan_full(
     let map = if whole_map { Some(whole_map_files(&mut plan, usrdir, &all)?) } else { None };
     let mut source_ides: BTreeMap<PathBuf, Option<IdeMaps>> = BTreeMap::new();
     let mut target_ide: Option<IdeMaps> = None;
-    // Texture name (lower case) -> model, database that should get it if the game has none, and the name as the
-    // first model wrote it: the game's lookup is case-sensitive (TextureDatabaseRuntime hash 0x7af44, no lowering),
+    // Texture name (lower case) and the database its model reads -> model, and the name as the first model wrote it: the game's lookup is case-sensitive (TextureDatabaseRuntime hash 0x7af44, no lowering),
     // so an added row must carry the model's spelling.
-    let mut needed: BTreeMap<String, (String, &'static str, String)> = BTreeMap::new();
+    let mut needed: BTreeMap<(String, &'static str), (String, String)> = BTreeMap::new();
     let mut spellings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // (model, texture, database it reads)
+    let mut uses: BTreeSet<(String, String, &'static str)> = BTreeSet::new();
     let written_by_map = |item: &Item| map.is_some() && item.entry.is_none() && below_data(&item.file).is_some(); // by whole_map_files
     let models: Vec<&Item> = all.iter().filter(|i| !lower(&i.name).ends_with(".txd") && !written_by_map(i)).collect();
     // Where a source file goes: an archive named like one of the game's goes only into that one.
@@ -540,8 +599,9 @@ pub fn plan_full(
                         let database = IMAGES.iter().find(|(n, _)| *n == at).map_or("gta3", |i| i.1);
                         if let Some(Ok(names)) = textures {
                             for t in names.iter().filter(|t| !t.is_empty()) {
-                                needed.entry(lower(t)).or_insert((item.name.clone(), database, t.to_string()));
+                                needed.entry((lower(t), database)).or_insert((item.name.clone(), t.to_string()));
                                 spellings.entry(lower(t)).or_default().insert(t.to_string());
+                                uses.insert((lower(item.name.trim_end_matches(|c| c != '.').trim_end_matches('.')), lower(t), database));
                             }
                         }
                     }
@@ -623,8 +683,9 @@ pub fn plan_full(
                     match textures.unwrap_or_else(|| Ok(Vec::new())) {
                         Ok(names) => {
                             for t in names.iter().filter(|t| !t.is_empty()) {
-                                needed.entry(lower(t)).or_insert((item.name.clone(), database, t.to_string()));
+                                needed.entry((lower(t), database)).or_insert((item.name.clone(), t.to_string()));
                                 spellings.entry(lower(t)).or_default().insert(t.to_string());
+                                uses.insert((lower(item.name.trim_end_matches(|c| c != '.').trim_end_matches('.')), lower(t), database));
                             }
                         }
                         Err(e) => plan.note("unchecked", at, &item.name, format!("textures not checked: {e}")),
@@ -655,18 +716,27 @@ pub fn plan_full(
         }
       }
     }
-    needed.retain(|name, _| !plan.databases.iter().any(|d| d.rows.contains_key(name)));
+    // A model reads the database of its archive only: the same name in another one does not help it (DECISIONS 130).
+    needed.retain(|(name, database), _| !plan.databases.iter().any(|d| d.name == *database && d.rows.contains_key(name)));
 
     // (database, row holding the picture) -> every source picture that ends there: (TXD name, image, whether a PS2
     // TXD gave it, the row the TXD matched: the picture row itself or an affiliate pointing to it).
     let mut rows: BTreeMap<(usize, usize), Vec<(String, ImageRGBA, bool, usize)>> = BTreeMap::new();
     let mut new_txd: Vec<(usize, usize, String, ImageRGBA)> = Vec::new();
     // name -> (TXD, picture) of every source that has it
-    let mut missing: BTreeMap<String, Vec<(String, ImageRGBA)>> = BTreeMap::new();
+    let mut missing: BTreeMap<(String, &'static str), Vec<(String, ImageRGBA)>> = BTreeMap::new();
+    let mut to_mark: Vec<(usize, usize)> = Vec::new();
+    let txds = txd_names(usrdir, &plan.files);
+    // A TXD's own textures, and the pictures of the TXDs others borrow from.
+    let mut holds: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut lent: BTreeMap<(String, String), (ImageRGBA, bool)> = BTreeMap::new();
+    let lenders: BTreeSet<&String> = if whole_map { txds.parent.values().collect() } else { BTreeSet::new() };
     let dictionaries: Vec<&Item> = all.iter().filter(|i| lower(&i.name).ends_with(".txd")).collect();
     let read = |item: &&Item| item.read().and_then(|b| Ok((crate::identify::file_origin(&item.name, &b) == Some("PS2"), txd::read(&b)?)));
     for (&item, found) in dictionaries.chunks(par::BATCH).flat_map(|batch| batch.iter().zip(par::map(batch, read))) {
         let stem = item.name[..item.name.len() - 4].to_string();
+        // The TXD's name as the game writes it into NAME_<txd> (DECISIONS 130).
+        let txd = txds.spelled.get(&lower(&stem)).cloned().unwrap_or_else(|| lower(&stem));
         let (is_ps2, dict) = match found {
             Ok(found) => found,
             Err(e) => {
@@ -676,36 +746,50 @@ pub fn plan_full(
         };
         for t in dict.textures {
             let (short, long) = (lower(&t.name), lower(&format!("{stem}_{}", t.name)));
-            if needed.contains_key(&short) {
-                missing.entry(short).or_default().push((lower(&stem), t.image.clone()));
+            if whole_map {
+                holds.insert((lower(&stem), short.clone()));
+                if lenders.contains(&lower(&stem)) {
+                    lent.insert((lower(&stem), short.clone()), (t.image.clone(), is_ps2));
+                }
+            }
+            let own = IMAGES.iter().find(|(n, _)| *n == item.origin);
+            let mut found = false;
+            for database in IMAGES.iter().map(|i| i.1).filter(|d| own.is_none_or(|o| o.1 == *d)) {
+                if needed.contains_key(&(short.clone(), database)) {
+                    missing.entry((short.clone(), database)).or_default().push((txd.clone(), t.image.clone()));
+                    found = true;
+                }
+            }
+            if found {
                 continue;
             }
-            let mut found = false;
             let mut broken = Vec::new();
             for (k, d) in plan.databases.iter().enumerate() {
                 // The player's rows are txd_texture; its plain names would be another model's texture. Textures from
                 // an archive named like a game one stay in that archive's database.
                 let player = d.name == "playerhi";
-                let own = IMAGES.iter().find(|(n, _)| *n == item.origin);
                 if own.map_or(player && !d.rows.contains_key(&long), |(_, database)| *database != d.name) {
                     continue;
                 }
-                // The row the game reads for this TXD: NAME_<txd> when NAME has hassibling=1 (GetTexture, DECISIONS 105).
-                let sibling = d.rows.get(&short).filter(|&&r| d.data.property_of(r, "hassibling").is_some_and(|v| v != "0"));
-                let own_row = sibling.and_then(|_| d.rows.get(&format!("{short}_{}", lower(&stem))));
-                let Some(&row) = d.rows.get(&long).or(own_row).or_else(|| d.rows.get(&short)) else { continue };
-                found = true;
-                if add_new {
-                    // A TXD the mod brings: the game's row stays for the game's TXDs (DECISIONS 109).
-                    new_txd.push((k, row, lower(&stem), t.image.clone()));
+                let read = rows_read(d, &short, Some(&long), &txd, whole_map);
+                if read.is_empty() {
                     continue;
                 }
-                // An affiliate has no picture of its own: its TXD's picture goes with the row it points to (DECISIONS 108).
-                let Some(root) = (if d.data.is_affiliate(row) { d.data.affiliate_root_of(row) } else { Some(row) }) else {
-                    broken.push((d.name, t.name.clone()));
-                    continue;
-                };
-                rows.entry((k, root)).or_default().push((lower(&stem), t.image.clone(), is_ps2, row));
+                found = true;
+                for (row, mark) in read {
+                    to_mark.extend(mark.map(|base| (k, base)));
+                    if add_new {
+                        // A TXD the mod brings: the game's row stays for the game's TXDs (DECISIONS 109).
+                        new_txd.push((k, row, txd.clone(), t.image.clone()));
+                        continue;
+                    }
+                    // An affiliate has no picture of its own: its TXD's picture goes with the row it points to (DECISIONS 108).
+                    let Some(root) = (if d.data.is_affiliate(row) { d.data.affiliate_root_of(row) } else { Some(row) }) else {
+                        broken.push((d.name, t.name.clone()));
+                        continue;
+                    };
+                    rows.entry((k, root)).or_default().push((txd.clone(), t.image.clone(), is_ps2, row));
+                }
             }
             for (at, name) in broken.drain(..) {
                 plan.note("failed", at, &name, "the game's row points to a missing row");
@@ -714,6 +798,32 @@ pub fn plan_full(
                 plan.note("unused texture", &item.name, &t.name, "not in the database and no imported model asks for it");
             }
         }
+    }
+    // A model whose TXD lacks a texture shows the one of the TXD's parent (txdp) on the PS2; the PS3 knows no parents
+    // and reads NAME_<own TXD> or NAME like for its own (DECISIONS 130).
+    for (model, name, database) in uses {
+        let Some(txd) = txds.of_model.get(&model) else { continue };
+        if holds.contains(&(txd.clone(), name.clone())) {
+            continue;
+        }
+        let parents = std::iter::successors(txds.parent.get(txd), |p| txds.parent.get(*p)).take(8);
+        let Some((image, is_ps2)) = parents.filter_map(|p| lent.get(&(p.clone(), name.clone()))).next() else { continue };
+        let Some(k) = plan.databases.iter().position(|d| d.name == database) else { continue };
+        let d = &plan.databases[k];
+        let txd = txds.spelled.get(txd).unwrap_or(txd);
+        for (row, mark) in rows_read(d, &name, None, txd, whole_map) {
+            to_mark.extend(mark.map(|base| (k, base)));
+            if let Some(root) = if d.data.is_affiliate(row) { d.data.affiliate_root_of(row) } else { Some(row) } {
+                let at = rows.entry((k, root)).or_default();
+                if !at.iter().any(|(stem, _, _, own)| stem == txd && *own == row) {
+                    at.push((txd.clone(), image.clone(), *is_ps2, row));
+                }
+            }
+        }
+    }
+    for (k, row) in to_mark {
+        plan.databases[k].data.set_property_of(row, "hassibling", "1");
+        plan.databases[k].changed += 1;
     }
     for (k, row, stem, image) in new_txd {
         let d = &plan.databases[k];
@@ -739,9 +849,11 @@ pub fn plan_full(
                 None => pictures.push((image, vec![(stem, own)], ps2)),
             }
         }
-        pictures.sort_by_key(|p| std::cmp::Reverse(p.1.len()));
+        // A row NAME_<txd> is first of all that TXD's own: the others that point to it can get rows, it cannot (DECISIONS 130).
+        let owns = |p: &(ImageRGBA, Vec<(String, usize)>, bool)| p.1.iter().any(|(stem, own)| *own == row && name.ends_with(&format!("_{stem}")));
+        pictures.sort_by_key(|p| std::cmp::Reverse((owns(p), p.1.len())));
         // A row already named NAME_<txd> (matched first, above) with no affiliates has nobody to split with.
-        let is_child = pictures.iter().all(|p| p.1.iter().all(|(stem, own)| *own == row && lower(&name).ends_with(&format!("_{stem}"))));
+        let is_child = pictures.iter().all(|p| p.1.iter().all(|(stem, own)| *own == row && lower(&name).ends_with(&format!("_{}", lower(stem)))));
         if pictures.len() > 1 && is_child {
             plan.note("conflict", at, &name, "");
             continue;
@@ -775,7 +887,7 @@ pub fn plan_full(
                 // The TXD's own row NAME_<txd> as an affiliate becomes a picture row; a shared row (the base NAME,
                 // affiliate or not) stays for the other TXDs and this one gets NAME_<txd> beside it.
                 let own_name = plan.databases[k].data.entries[own].name.clone();
-                if own != row && lower(&own_name).ends_with(&format!("_{stem}")) {
+                if own != row && own_name.ends_with(&format!("_{stem}")) {
                     own_picture(&mut plan, k, own, &stem, &image)?;
                 } else {
                     add_child(&mut plan, k, own, &own_name, &stem, &image)?;
@@ -783,8 +895,9 @@ pub fn plan_full(
             }
         }
     }
-    for (key, (model, database, name)) in needed {
-        if let Some(other) = spellings.get(&key).filter(|v| v.len() > 1) {
+    for (key, (model, name)) in needed {
+        let database = key.1;
+        if let Some(other) = spellings.get(&key.0).filter(|v| v.len() > 1) {
             let list = other.iter().cloned().collect::<Vec<_>>().join(", ");
             plan.note("case variants", database, &name, format!("models spell it {list}; the row gets {name}, the others find nothing"));
         }
@@ -822,6 +935,38 @@ pub fn plan_full(
     Ok(plan)
 }
 
+/// The rows the game reads for the texture `short` of the TXD `txd`: NAME_<txd> when NAME, or a row it points to, has
+/// hassibling=1 (GetTexture, DECISIONS 105), in the spelling the game asks for (DECISIONS 130); else NAME. A name held
+/// in several spellings gives one row each. In a whole map every TXD is a source, so a NAME_<txd> without that mark on
+/// NAME is used too; the second value is then the row that needs the mark. `long`: the player's txd_NAME rows.
+fn rows_read(d: &Database, short: &str, long: Option<&str>, txd: &str, whole_map: bool) -> Vec<(usize, Option<usize>)> {
+    if let Some(&row) = long.and_then(|l| d.rows.get(l)) {
+        return vec![(row, None)];
+    }
+    let bases = d.spelled.get(short).cloned().or_else(|| d.rows.get(short).map(|&r| vec![r])).unwrap_or_default();
+    let read = |base: usize| {
+        let marked = has_sibling(&d.data, base);
+        match d.data.find_by_name(&format!("{}_{txd}", d.data.entries[base].name)).filter(|_| marked || whole_map) {
+            Some(own) => (own, (!marked).then_some(base)),
+            None => (base, None),
+        }
+    };
+    bases.into_iter().map(read).collect()
+}
+
+/// GetEntry (PS3 0x7ecc8) ORs hassibling of every row it passes on the way from NAME to the picture.
+fn has_sibling(data: &TextureDatabase, row: usize) -> bool {
+    let mut at = Some(row);
+    for _ in 0..16 {
+        let Some(row) = at else { return false };
+        if data.property_of(row, "hassibling").is_some_and(|v| v != "0") {
+            return true;
+        }
+        at = data.affiliate_target_of(row);
+    }
+    false
+}
+
 /// Gives the TXD `stem` its own picture of the texture `name` (row `row` of database `k`): a row NAME_<stem>, and
 /// hassibling=1 on NAME, as the game's own databases do (DECISIONS 105). The game looks for NAME_<current TXD> when
 /// any row named NAME has hassibling=1 (TextureDatabaseRuntime::GetTexture, PS3 0x81f84).
@@ -829,15 +974,15 @@ fn add_child(plan: &mut Plan, k: usize, row: usize, name: &str, stem: &str, imag
     let child = format!("{name}_{stem}");
     let d = &mut plan.databases[k];
     let at = d.name;
+    if !has_sibling(&d.data, row) {
+        d.data.set_property_of(row, "hassibling", "1");
+    }
     match d.data.find_by_name(&child) {
         Some(i) if d.data.is_affiliate(i) => return own_picture(plan, k, i, stem, image),
         Some(i) => d.data.replace(i, image.clone(), None)?,
         None => {
             d.data.add(&child, image.clone(), None)?;
         }
-    }
-    if d.data.property_of(row, "hassibling").is_none() {
-        d.data.set_property_of(row, "hassibling", "1");
     }
     d.changed += 1;
     plan.note("txd texture", at, &child, format!("{stem}.txd has another picture of {name}"));
