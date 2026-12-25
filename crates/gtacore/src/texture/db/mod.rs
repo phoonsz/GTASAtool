@@ -3,6 +3,7 @@
 // Copyright (c) 2026 rod1onov98, MIT License: see LICENSE-MobileTexDBEditor in the texture folder.
 use super::codec::*;
 use super::text::{self, endian_for_tag, Endian};
+use super::picture::{dxt_level_size, encode_like, half, Dxt, Picture};
 use super::ImageRGBA;
 use crate::Result;
 use std::sync::Mutex;
@@ -16,6 +17,8 @@ mod record;
 mod lines;
 mod write;
 mod save;
+mod exact;
+pub use exact::Exact;
 pub use properties::*;
 use record::*;
 use lines::*;
@@ -40,6 +43,8 @@ pub enum StoreAs {
     Auto,
     Rgba8888,
     Rgba4444,
+    /// No alpha.
+    Rgb565,
     Dxt1,
     Dxt5,
 }
@@ -52,8 +57,10 @@ pub struct TextureEntry {
     pub original_index: Option<usize>,
     pub deleted: bool,
     pub replacement: Option<ImageRGBA>,
-    /// The new picture as the DXT data of its first level (true: DXT5), which is stored as it is; `replacement` then has only the size.
-    pub blocks: Option<(bool, Vec<u8>)>,
+    /// The new picture as the DXT data of its file, which is stored as it is; `replacement` then has only the size.
+    pub blocks: Option<Dxt>,
+    /// The smaller levels the picture came with.
+    pub mips: Vec<ImageRGBA>,
     pub store_as: StoreAs,
     /// The row was not UTF-8 and is held byte-for-byte as Latin-1.
     pub latin1: bool,
@@ -65,11 +72,16 @@ impl TextureEntry {
         let r = self.replacement.as_ref()?;
         match &self.blocks {
             None => Some(std::borrow::Cow::Borrowed(r)),
-            Some((dxt5, data)) => {
-                let decode = if *dxt5 { decode_dxt5 } else { decode_dxt1 };
-                decode(data, r.width, r.height, Endian::Little).ok().map(std::borrow::Cow::Owned)
-            }
+            Some(dxt) => dxt.decode(0, r.width, r.height).map(std::borrow::Cow::Owned),
         }
+    }
+
+    fn hold(&mut self, picture: Picture) {
+        let Picture { mut image, mips, dxt } = picture;
+        if dxt.is_some() {
+            image.pixels = Vec::new();
+        }
+        (self.replacement, self.mips, self.blocks) = (Some(image), mips, dxt);
     }
 
     pub fn name_bytes(&self) -> Vec<u8> {
@@ -147,9 +159,14 @@ pub struct TextureDatabase {
 pub struct Replacement {
     index: usize,
     line: String,
-    image: ImageRGBA,
-    /// As `TextureEntry::blocks`.
-    pub blocks: Option<(bool, Vec<u8>)>,
+    picture: Picture,
+}
+
+impl Replacement {
+    /// Whether the picture's own DXT data is stored.
+    pub fn is_copied(&self) -> bool {
+        self.picture.dxt.is_some()
+    }
 }
 
 pub fn hash32(data: &[u8]) -> u32 {
@@ -436,8 +453,13 @@ impl TextureDatabase {
 
     /// `source_hash` is hash32 of the imported image file's bytes; it is written as png=.
     pub fn replace(&mut self, index: usize, image: ImageRGBA, source_hash: Option<u32>) -> Result<()> {
-        let line = self.replaced_line(index, &image, source_hash)?;
-        self.put(Replacement { index, line, image, blocks: None });
+        self.replace_picture(index, image.into(), source_hash)
+    }
+
+    /// The same with a picture as its file holds it: DXT data and smaller levels are stored as they are (DECISIONS 138).
+    pub fn replace_picture(&mut self, index: usize, picture: Picture, source_hash: Option<u32>) -> Result<()> {
+        let line = self.replaced_line(index, &picture.image, source_hash)?;
+        self.put(Replacement { index, line, picture });
         Ok(())
     }
 
@@ -464,31 +486,34 @@ impl TextureDatabase {
         Ok(update_image_line(&e.line, image, source_hash, self.writes_mip_chains()))
     }
 
-    /// The same with the DXT data of the picture's first level, which is stored untouched (DECISIONS 134).
-    pub fn replace_blocks(&mut self, index: usize, image: ImageRGBA, dxt5: bool, data: Vec<u8>) -> Result<()> {
-        let r = self.replacement(index, image, Some((dxt5, data)))?;
-        self.put(r);
-        Ok(())
-    }
-
-    /// `replace` (or, with DXT data, `replace_blocks`) up to the point where the database changes, so that it can be done
-    /// for many rows at once; `put` finishes it.
-    pub fn replacement(&self, index: usize, mut image: ImageRGBA, blocks: Option<(bool, Vec<u8>)>) -> Result<Replacement> {
-        let line = self.replaced_line(index, &image, None)?;
-        if blocks.is_some() {
-            image.pixels = Vec::new();
-        }
-        Ok(Replacement { index, line, image, blocks })
+    /// `replace_picture` up to the point where the database changes, so that it can be done for many rows at once; `put`
+    /// finishes it.
+    pub fn replacement(&self, index: usize, picture: Picture) -> Result<Replacement> {
+        Ok(Replacement { index, line: self.replaced_line(index, &picture.image, None)?, picture })
     }
 
     pub fn put(&mut self, r: Replacement) {
         let e = &mut self.entries[r.index];
         e.line = r.line;
-        e.replacement = Some(r.image);
-        e.blocks = r.blocks;
+        e.hold(r.picture);
+    }
+
+    /// The rows were made from these very pictures, but what the database holds of them was compressed worse, some of it twice
+    /// (DECISIONS 134): which ones would gain by being stored again.
+    pub fn held_worse(&self, rows: &[(usize, &Picture)]) -> Vec<bool> {
+        crate::par::map(rows, |(row, picture)| {
+            let same_size = |i: &ImageRGBA| (i.width, i.height) == (picture.image.width, picture.image.height);
+            self.decode(*row).is_ok_and(|held| same_size(&held) && picture.better_than(&held))
+        })
     }
 
     pub fn add(&mut self, name: &str, image: ImageRGBA, source_hash: Option<u32>) -> Result<usize> {
+        self.add_picture(name, image.into(), source_hash)
+    }
+
+    /// As `replace_picture`.
+    pub fn add_picture(&mut self, name: &str, picture: Picture, source_hash: Option<u32>) -> Result<usize> {
+        let image = &picture.image;
         if name.is_empty() {
             return Err("Texture name is empty".into());
         }
@@ -506,12 +531,10 @@ impl TextureDatabase {
         }
         let index = self.entries.len();
         let chain = self.writes_mip_chains();
-        self.entries.push(TextureEntry {
-            name: name.to_string(),
-            line: make_image_line(name, &image, 2, source_hash, chain),
-            replacement: Some(image),
-            ..Default::default()
-        });
+        let line = make_image_line(name, image, 2, source_hash, chain);
+        let mut entry = TextureEntry { name: name.to_string(), line, ..Default::default() };
+        entry.hold(picture);
+        self.entries.push(entry);
         if let Some(map) = self.name_index.get_mut().unwrap_or_else(|e| e.into_inner()) {
             map.insert(name.to_string(), index);
         }

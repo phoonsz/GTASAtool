@@ -19,7 +19,7 @@ use gtacore::archive::img;
 use gtacore::data::dat;
 use gtacore::model::{colmesh, convert, mesh};
 use gtacore::texture::db::{StoreAs, TextureDatabase};
-use gtacore::texture::{lookup, txd, ImageRGBA};
+use gtacore::texture::{lookup, picture::Picture, txd, ImageRGBA};
 use gtacore::ops;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -179,7 +179,7 @@ pub struct BatchItem {
     pub target_name: String,
     pub via_affiliate: bool,
     // BatchMode::TxdImport
-    pub image: ImageRGBA,
+    pub image: Picture,
     /// Row properties chosen in the Properties editor (key -> value; an absent key is not set).
     pub props: BTreeMap<String, String>,
     /// Keys the editor changed for this texture. Applied on OK: a key absent from props is removed.
@@ -210,7 +210,7 @@ impl Default for BatchItem {
             existing: None,
             target_name: String::new(),
             via_affiliate: false,
-            image: ImageRGBA::default(),
+            image: Picture::default(),
             props: BTreeMap::new(),
             prop_edits: BTreeSet::new(),
             store_as: StoreAs::Auto,

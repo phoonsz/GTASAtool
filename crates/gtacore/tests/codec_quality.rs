@@ -202,6 +202,81 @@ fn dxt_pictures_that_end_inside_a_block_are_cut_off_there() {
 }
 
 #[test]
+fn one_colour_uses_the_shades_between_the_endpoints() {
+    // 565 alone is up to 4 off; a mix of two endpoints comes closer
+    let far = |c: [u8; 4]| {
+        let out = decode_dxt1(&encode_dxt_level(&flat(4, c), false), 4, 4, Endian::Little).unwrap();
+        (0..3).map(|k| out.pixels[k].abs_diff(c[k])).max().unwrap()
+    };
+    for v in 0..=255 {
+        assert!(far([v, 255 - v, v / 2, 255]) <= 2, "{v}: {}", far([v, 255 - v, v / 2, 255]));
+    }
+}
+
+#[test]
+fn dxt1_holes_are_exact_and_opaque_dxt1_has_none() {
+    let mut img = synth("text", 16);
+    img.pixels.chunks_exact_mut(4).enumerate().for_each(|(n, p)| p[3] = if n % 5 == 0 || n / 16 < 4 { 0 } else { 255 });
+    let out = decode_dxt1(&encode_dxt1_with_holes(&img), 16, 16, Endian::Little).unwrap();
+    assert!(out.pixels.chunks_exact(4).zip(img.pixels.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+    // black and two colours tempt the encoder to use the clear index as black
+    let mut dark = synth("text", 16);
+    dark.pixels.chunks_exact_mut(4).step_by(3).for_each(|p| p.copy_from_slice(&[0, 0, 0, 255]));
+    let out = decode_dxt1(&encode_dxt_level(&dark, false), 16, 16, Endian::Little).unwrap();
+    assert!(out.pixels.chunks_exact(4).all(|p| p[3] == 255));
+}
+
+#[test]
+fn eight_or_fewer_alpha_values_on_a_line_are_exact() {
+    let mut img = flat(4, [9, 9, 9, 255]);
+    for (n, p) in img.pixels.chunks_exact_mut(4).enumerate() {
+        p[3] = [0, 255, 40, 80, 120, 200][n % 6]; // the four steps from 40 to 200 are 40, 72, 104, 136, 168, 200
+    }
+    let out = decode_dxt5(&encode_dxt_level(&img, true), 4, 4, Endian::Little).unwrap();
+    let worst = out.pixels.chunks_exact(4).zip(img.pixels.chunks_exact(4)).map(|(a, b)| a[3].abs_diff(b[3])).max().unwrap();
+    assert!(worst <= 16, "{worst}");
+    for (n, p) in img.pixels.chunks_exact_mut(4).enumerate() {
+        p[3] = 30 + 28 * (n % 8) as u8;
+    }
+    assert_eq!(decode_dxt5(&encode_dxt_level(&img, true), 4, 4, Endian::Little).unwrap().pixels[3..].iter().step_by(4).collect::<Vec<_>>(), img.pixels[3..].iter().step_by(4).collect::<Vec<_>>());
+}
+
+/// Every pair of endpoints of a small set, tried one by one: the encoder is never worse than those.
+#[test]
+fn dxt_blocks_are_as_good_as_a_search_of_endpoints() {
+    let mut x = 7u32;
+    let mut next = |n: u32| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 16) % n
+    };
+    for _ in 0..40 {
+        let few: Vec<[u8; 4]> = (0..4).map(|_| [next(256) as u8, next(256) as u8, next(256) as u8, 255]).collect();
+        let img = ImageRGBA { width: 4, height: 4, pixels: (0..16).flat_map(|_| few[next(4) as usize]).collect() };
+        let error = |data: &[u8]| {
+            let d = decode_dxt1(data, 4, 4, Endian::Little).unwrap();
+            d.pixels.iter().zip(&img.pixels).map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum::<u64>()
+        };
+        let own = error(&encode_dxt_level(&img, false));
+        // the block's own colours as endpoints, each pixel with its best index
+        for a in &few {
+            for b in &few {
+                let word = |c: &[u8; 4]| (u16::from(c[0] >> 3) << 11) | (u16::from(c[1] >> 2) << 5) | u16::from(c[2] >> 3);
+                let (c0, c1) = (word(a).max(word(b)), word(a).min(word(b)));
+                if c0 == c1 {
+                    continue;
+                }
+                let block = |bits: u32| [&c0.to_le_bytes()[..], &c1.to_le_bytes(), &bits.to_le_bytes()].concat();
+                let shown = [0u32, 0x5555_5555, 0xAAAA_AAAA, 0xFFFF_FFFF].map(|bits| decode_dxt1(&block(bits), 4, 4, Endian::Little).unwrap());
+                let best: u64 = (0..16)
+                    .map(|n| shown.iter().map(|s| (0..3).map(|c| u64::from(s.pixels[n * 4 + c].abs_diff(img.pixels[n * 4 + c])).pow(2)).sum::<u64>()).min().unwrap())
+                    .sum();
+                assert!(own <= best, "{own} against {best}");
+            }
+        }
+    }
+}
+
+#[test]
 fn dxt_encoder_quality_on_generated_images() {
     for (kind, floor) in [("gradient", 37.0), ("text", 40.0)] {
         let src = synth(kind, 64);

@@ -167,7 +167,7 @@ impl App {
                 failed += 1;
                 continue;
             };
-            for tex in dict.textures {
+            for tex in &dict.textures {
                 let mut item = BatchItem {
                     name: format!("{stem}_{}", tex.name),
                     size_text: format!("{} x {}", tex.image.width, tex.image.height),
@@ -197,7 +197,7 @@ impl App {
                         }
                     }
                 }
-                item.image = tex.image;
+                item.image = txd::picture(&bytes, tex);
                 batch.push(item);
             }
         }
@@ -461,17 +461,17 @@ impl App {
         let image = if mode == BatchMode::ImageFiles {
             let image = self.platform.load_image(&item.path)?;
             hash = ops::file_hash(&item.path);
-            image
+            image.into()
         } else {
             std::mem::take(&mut item.image)
         };
         let db = self.db.as_mut().ok_or("no database")?;
         let index = match item.existing {
             Some(i) => {
-                db.replace(i, image, hash)?;
+                db.replace_picture(i, image, hash)?;
                 i
             }
-            None => db.add(&item.name, image, hash)?,
+            None => db.add_picture(&item.name, image, hash)?,
         };
         write_row_props(db, index, &item);
         db.set_store_as(index, item.store_as);

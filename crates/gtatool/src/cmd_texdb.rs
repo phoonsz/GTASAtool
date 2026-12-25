@@ -2,7 +2,7 @@
 use crate::common::*;
 use crate::Options;
 use gtacore::texture::db::{self, ListSortKey, Replacement, TextureDatabase};
-use gtacore::texture::{codec::dxt3_to_dxt5, imageio, txd, ImageRGBA};
+use gtacore::texture::{self, imageio, picture::Picture, txd, ImageRGBA};
 use gtacore::{ops, par, Result};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -257,21 +257,21 @@ pub fn import_txd(txt: &Path, source: &Path, out: &Path, dry_run: bool, allow_re
     let rows: BTreeMap<String, usize> =
         db.entries.iter().enumerate().rev().filter(|(_, e)| !e.deleted).map(|(i, e)| (lower(&e.name), i)).collect();
     // The first texture of each row, how many there are for it and whether their pictures differ.
-    let mut wanted: BTreeMap<usize, (txd::Texture, usize, bool)> = BTreeMap::new();
-    let mut want = |row: usize, t: txd::Texture| match wanted.entry(row) {
+    let mut wanted: BTreeMap<usize, (Picture, usize, bool)> = BTreeMap::new();
+    let mut want = |row: usize, t: Picture| match wanted.entry(row) {
         Entry::Vacant(e) => {
             e.insert((t, 1, false));
         }
         Entry::Occupied(mut e) => {
             let (first, count, differ) = e.get_mut();
             *count += 1;
-            *differ |= t.image != first.image;
+            *differ |= t != *first;
         }
     };
-    let mut unknown: Vec<(String, txd::Texture)> = Vec::new();
+    let mut unknown: Vec<(String, Picture)> = Vec::new();
     let (mut by_prefix, mut by_name) = (0, 0);
     let all: Vec<usize> = (0..dicts.len()).collect();
-    let read = |&i: &usize| dicts.read(i).and_then(|d| txd::read(&d));
+    let read = |&i: &usize| dicts.read(i).and_then(|d| txd::pictures(&d));
     par::in_order(&all, PICTURES, read, |&i, dict| -> Result<()> {
         let stem = entry_stem(dicts.name(i));
         let dict = match dict {
@@ -282,13 +282,13 @@ pub fn import_txd(txt: &Path, source: &Path, out: &Path, dry_run: bool, allow_re
                 return Ok(());
             }
         };
-        for t in dict.textures {
+        for (called, t) in dict {
             seen += 1;
-            let full = format!("{stem}_{}", t.name);
+            let full = format!("{stem}_{called}");
             if let Some(&i) = rows.get(&lower(&full)) {
                 by_prefix += 1;
                 want(i, t);
-            } else if let Some(&i) = rows.get(&lower(&t.name)) {
+            } else if let Some(&i) = rows.get(&lower(&called)) {
                 by_name += 1;
                 want(i, t);
             } else {
@@ -297,6 +297,10 @@ pub fn import_txd(txt: &Path, source: &Path, out: &Path, dry_run: bool, allow_re
         }
         Ok(())
     })?;
+    // Rows made from these very pictures stay, unless the database holds them compressed worse.
+    let made_from = |i: usize, t: &Picture| db.entries[i].line.contains(&format!("img={:08x}", db::image_hash(&t.image)));
+    let own: Vec<(usize, &Picture)> = wanted.iter().filter(|(&i, (t, _, differ))| !differ && !db.is_affiliate(i) && made_from(i, t)).map(|(&i, (t, ..))| (i, t)).collect();
+    let kept: BTreeSet<usize> = own.iter().zip(db.held_worse(&own)).filter(|(_, worse)| !worse).map(|((i, _), _)| *i).collect();
     for (i, (t, count, differ)) in wanted {
         let name = db.entries[i].name.clone();
         if db.is_affiliate(i) {
@@ -311,7 +315,7 @@ pub fn import_txd(txt: &Path, source: &Path, out: &Path, dry_run: bool, allow_re
             continue;
         }
         let (w, h) = (t.image.width, t.image.height);
-        if db.entries[i].line.contains(&format!("img={:08x}", db::image_hash(&t.image))) {
+        if kept.contains(&i) {
             same += 1;
             continue;
         }
@@ -326,7 +330,7 @@ pub fn import_txd(txt: &Path, source: &Path, out: &Path, dry_run: bool, allow_re
         }
         println!("replace  {name} ({}x{} -> {w}x{h})", db.width_of(i), db.height_of(i));
         if !dry_run {
-            db.replace(i, t.image, None)?;
+            db.replace_picture(i, t, None)?;
         }
         replaced += 1;
     }
@@ -343,7 +347,7 @@ pub fn import_txd(txt: &Path, source: &Path, out: &Path, dry_run: bool, allow_re
         }
         println!("add      {name} ({}x{})", t.image.width, t.image.height);
         if !dry_run {
-            db.add(&name, t.image, None)?;
+            db.add_picture(&name, t, None)?;
         }
         added += 1;
     }
@@ -365,31 +369,10 @@ pub fn import_txd(txt: &Path, source: &Path, out: &Path, dry_run: bool, allow_re
     Ok(status)
 }
 
-// Difference of two RGBA images of one size, 0..255: the larger of the mean colour difference (each colour weighted by
-// its own alpha: a colour under alpha 0 is never seen) and the mean alpha difference. Opaque pictures: the RGB mean. Gang-tag masks hold their shape in alpha only
-// (DECISIONS 101): with RGB alone, two black masks of different shapes counted as the same picture.
+// gtacore::texture::difference with the better of the two ways up: database rows may be stored either way.
 fn difference(a: &[u8], b: &[u8], width: usize) -> f64 {
-    let seen = |p: &[u8], c: usize| u32::from(p[c]) * u32::from(p[3]) / 255;
-    // Stops with infinity when the result is sure to be above `limit`: the sums only grow.
-    let direct = |flip: bool, limit: f64| {
-        let pixels = (a.len() / 4) as f64;
-        let rows = a.len() / (width * 4);
-        let (mut colour, mut alpha) = (0u64, 0u64);
-        for (y, row) in a.chunks_exact(width * 4).enumerate() {
-            let other = &b[(if flip { rows - 1 - y } else { y }) * width * 4..][..width * 4];
-            for (p, q) in row.chunks_exact(4).zip(other.chunks_exact(4)) {
-                colour += (0..3).map(|c| u64::from(seen(p, c).abs_diff(seen(q, c)))).sum::<u64>();
-                alpha += u64::from(p[3].abs_diff(q[3]));
-            }
-            if (colour as f64 / (3.0 * pixels)).max(alpha as f64 / pixels) > limit {
-                return f64::INFINITY;
-            }
-        }
-        (colour as f64 / (3.0 * pixels)).max(alpha as f64 / pixels)
-    };
-    // Database rows may be stored either way up, so the better of the two counts.
-    let upright = direct(false, f64::INFINITY);
-    upright.min(direct(true, upright))
+    let upright = texture::difference(a, b, width, false, f64::INFINITY);
+    upright.min(texture::difference(a, b, width, true, upright))
 }
 
 #[cfg(test)]
@@ -517,8 +500,6 @@ pub fn compare_rows(txt: &Path, source: &Path, report: &Path, list: &Path) -> Re
 /// own data, DXT blocks untouched (DECISIONS 134). `list`: exceptions, one a line: `+ROW` takes the PC's even if it looks
 /// different, `-ROW` keeps the database's.
 pub fn take(txt: &Path, source: &Path, out: &Path, list: &str) -> Result<u8> {
-    const DXT1: u32 = 0x3154_5844;
-    const DXT3: u32 = 0x3354_5844;
     let mut db = TextureDatabase::open(txt)?;
     let text = if list.is_empty() { String::new() } else { String::from_utf8_lossy(&read_file(Path::new(list))?).into_owned() };
     let marked = |sign: char| -> BTreeSet<String> { text.lines().filter_map(|l| l.trim().strip_prefix(sign)).map(lower).collect() };
@@ -564,24 +545,14 @@ pub fn take(txt: &Path, source: &Path, out: &Path, list: &str) -> Result<u8> {
         wanted.entry(*k).or_default().push((*root, *n));
     }
     let (mut whole, mut again) = (0, 0);
-    // The textures of one dictionary, with their DXT data when that can be stored as it is.
+    // The textures of one dictionary, with their DXT data and smaller levels.
     let taken = |db: &TextureDatabase, (k, rows): &(usize, Vec<(usize, usize)>)| -> Result<Vec<Replacement>> {
         let bytes = dicts.read(*k)?;
         let dict = txd::read(&bytes)?;
         let mut out = Vec::new();
         for &(root, n) in rows {
             let t = &dict.textures[n];
-            let data = bytes.get(t.first_level.clone()).unwrap_or_default();
-            let image = t.image.clone();
-            let (blocks, multiple) = (image.width.div_ceil(4) as usize * image.height.div_ceil(4) as usize, image.width % 4 == 0 && image.height % 4 == 0);
-            let whole = if t.d3d_format == DXT1 && !image.has_alpha() && multiple && data.len() >= 8 * blocks {
-                Some((false, data[..8 * blocks].to_vec()))
-            } else if t.d3d_format == DXT3 && image.has_alpha() && multiple && data.len() >= 16 * blocks {
-                Some((true, dxt3_to_dxt5(&data[..16 * blocks])))
-            } else {
-                None
-            };
-            out.push(db.replacement(root, image, whole)?);
+            out.push(db.replacement(root, txd::picture(&bytes, t))?);
         }
         Ok(out)
     };
@@ -589,7 +560,7 @@ pub fn take(txt: &Path, source: &Path, out: &Path, list: &str) -> Result<u8> {
     for batch in wanted.chunks(PICTURES) {
         for replacements in par::map(batch, |w| taken(&db, w)) {
             for r in replacements? {
-                *(if r.blocks.is_some() { &mut whole } else { &mut again }) += 1;
+                *(if r.is_copied() { &mut whole } else { &mut again }) += 1;
                 db.put(r);
             }
         }

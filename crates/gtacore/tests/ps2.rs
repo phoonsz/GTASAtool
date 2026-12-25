@@ -30,6 +30,28 @@ fn reads_a_32_bit_ps2_texture() {
 }
 
 #[test]
+fn the_smaller_levels_of_a_ps2_texture_are_read() {
+    // 32 bit, 4 x 2 with two more levels: each has its packet, whose word 16 is its length in 16 byte units
+    let packet = |colour: [u8; 4], pixels: usize| {
+        let mut p = vec![0u8; 80];
+        let body = colour.repeat(pixels.max(4));
+        p[64..68].copy_from_slice(&((body.len() / 16) as u32).to_le_bytes());
+        [p, body].concat()
+    };
+    let data = [packet([1, 2, 3, 128], 8), packet([10, 20, 30, 64], 2), packet([50, 60, 70, 0], 1)].concat();
+    let mut info = words(&[4, 2, 32, 0x20504]);
+    info.resize(64, 0);
+    info[48..52].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    let outer = [chunk(1, &info), chunk(1, &data)].concat();
+    let native = [chunk(1, &words(&[0x0032_5350, 0])), chunk(2, b"a\0\0\0"), chunk(2, &[0; 4]), chunk(1, &outer)].concat();
+    let file = chunk(0x16, &[chunk(1, &words(&[1])), chunk(0x15, &native)].concat());
+    let (name, picture) = &txd::pictures(&file).unwrap()[0];
+    assert_eq!((name.as_str(), picture.image.width, picture.dxt.is_none()), ("a", 4, true));
+    let levels: Vec<_> = picture.mips.iter().map(|m| (m.width, m.height, m.pixels[..4].to_vec())).collect();
+    assert_eq!(levels, [(2, 1, vec![10, 20, 30, 127]), (1, 1, vec![50, 60, 70, 0])]);
+}
+
+#[test]
 fn converts_a_ps2_strip_and_drops_the_padding_vertex() {
     // One split: positions (V4-16, 4 stored, ITOP says 3), then RET.
     let mut split = words(&[0x3000_0004 - 2, 2, 0, 0x6D04_8000]);

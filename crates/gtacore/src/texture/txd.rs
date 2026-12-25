@@ -1,6 +1,7 @@
 //! Reads a PC (Direct3D 9) RenderWare texture dictionary into RGBA images. Only the first mip level is decoded.
 //! Supported raster layouts: 8888, 888, 565, 555, 1555, 4444, L8, A8L8, 8-bit and 4-bit palettes, DXT1, DXT3 and
 //! DXT5. Anything else raises an error that names the texture, instead of producing a wrong image.
+use super::picture::{dxt_level_size, half, Dxt, Picture};
 use super::ImageRGBA;
 use crate::Result;
 
@@ -15,6 +16,10 @@ pub struct Texture {
     pub raster_flags: u32,
     /// Where the first level's data is in the file (PC textures).
     pub first_level: std::ops::Range<usize>,
+    /// How many levels the file says it has (PC textures).
+    pub levels: u8,
+    /// Where the whole native texture chunk is.
+    pub native: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -115,6 +120,116 @@ fn decode_dxt(data: &[u8], w: usize, h: usize, kind: u8) -> Result<ImageRGBA> {
     Ok(img)
 }
 
+// One level of a PC texture.
+fn level_image(s: &[u8], w: usize, h: usize, tex: &Texture, pal: &[u8], depth: u8) -> Result<ImageRGBA> {
+    const SHORT: &str = "pixel data is shorter than the image needs";
+    let (f, pal_type, n) = (tex.d3d_format, (tex.raster_flags >> 13) & 3, w * h);
+    let bad = |what: &str| format!("texture '{}': {what}", tex.name);
+    Ok(match f {
+        0x3154_5844 => decode_dxt(s, w, h, 1)?, // 'DXT1'
+        0x3354_5844 => decode_dxt(s, w, h, 3)?,
+        0x3554_5844 => decode_dxt(s, w, h, 5)?,
+        0x3254_5844 | 0x3454_5844 => return Err(bad("DXT2/DXT4 (premultiplied alpha) is not supported")),
+        _ => {
+            // The data must be there before the image is allocated.
+            let need = if pal_type != 0 {
+                if pal_type != 1 && depth == 4 { n.div_ceil(2) } else { n }
+            } else {
+                match f {
+                    21 | 22 => n * 4,
+                    23..=26 | 51 => n * 2,
+                    50 => n,
+                    _ => return Err(bad(&format!("unsupported Direct3D format {f}"))),
+                }
+            };
+            if s.len() < need {
+                return Err(bad(if pal_type != 0 { "palette indices are cut short" } else { SHORT }));
+            }
+            let mut img = ImageRGBA::new(w as u32, h as u32);
+            for (i, px) in img.pixels.chunks_exact_mut(4).enumerate() {
+                let rgba: [u8; 4] = if pal_type != 0 {
+                    let four = pal_type != 1 && depth == 4;
+                    let idx = if !four {
+                        usize::from(s[i])
+                    } else {
+                        // Low nibble first, except for palette type 3.
+                        let high = (i & 1 == 1) != (pal_type == 3);
+                        usize::from(if high { s[i / 2] >> 4 } else { s[i / 2] & 15 })
+                    };
+                    let c = pal.get(4 * idx..4 * idx + 4).ok_or_else(|| bad("palette index out of range"))?;
+                    [c[2], c[1], c[0], c[3]]
+                } else {
+                    match f {
+                        21 | 22 => [s[4 * i + 2], s[4 * i + 1], s[4 * i], if f == 21 { s[4 * i + 3] } else { 255 }],
+                        23..=26 => {
+                            let v = u16::from_le_bytes([s[2 * i], s[2 * i + 1]]);
+                            let c = u32::from(v);
+                            let five = |shift: u32| expand((c >> shift) & 31, 5);
+                            let four = |shift: u32| expand((c >> shift) & 15, 4);
+                            match f {
+                                23 => {
+                                    let [r, g, b] = rgb565(v);
+                                    [r, g, b, 255]
+                                }
+                                24 => [five(10), five(5), five(0), 255],
+                                25 => [five(10), five(5), five(0), if c & 0x8000 != 0 { 255 } else { 0 }],
+                                _ => [four(8), four(4), four(0), four(12)],
+                            }
+                        }
+                        50 => [s[i], s[i], s[i], 255],
+                        _ => [s[2 * i], s[2 * i], s[2 * i], s[2 * i + 1]],
+                    }
+                };
+                px.copy_from_slice(&rgba);
+            }
+            img
+        }
+    })
+}
+
+/// The texture with the smaller levels and the DXT data of its file (`d`, that `read` gave it from). DXT3 becomes DXT5: its colours
+/// stay, only the alpha is written the other way.
+pub fn picture(d: &[u8], tex: &Texture) -> Picture {
+    let mut out = Picture::from(tex.image.clone());
+    if tex.first_level.is_empty() {
+        out.mips = super::ps2::smaller_levels(d, tex.native.start + 12, tex.native.end);
+        return out;
+    }
+    let (w, h) = (tex.image.width, tex.image.height);
+    // the data of every level, as long as each follows the one before
+    let mut stored = vec![&d[tex.first_level.clone()]];
+    let mut at = tex.first_level.end;
+    for _ in 1..tex.levels {
+        let Some(size) = rd32(d, at).ok().filter(|&s| s > 0) else { break };
+        let Some(data) = d.get(at + 4..(at + 4).saturating_add(size as usize)).filter(|_| at + 4 + size as usize <= tex.native.end) else { break };
+        stored.push(data);
+        at += 4 + size as usize;
+    }
+    let sizes = std::iter::successors(Some((w, h)), |&s| Some(half(s)));
+    let (wide, convert): (bool, fn(&[u8]) -> Vec<u8>) = match tex.d3d_format {
+        0x3154_5844 => (false, <[u8]>::to_vec),
+        0x3354_5844 => (true, super::codec::dxt3_to_dxt5),
+        0x3554_5844 => (true, <[u8]>::to_vec),
+        _ => {
+            let palette = if (tex.raster_flags >> 13) & 3 == 0 { &[][..] } else { &d[tex.native.start + 24 + 88..tex.first_level.start - 4] };
+            let depth = d[tex.native.start + 24 + 84];
+            out.mips = stored.iter().zip(sizes).skip(1).map_while(|(s, (w, h))| level_image(s, w as usize, h as usize, tex, palette, depth).ok()).collect();
+            return out;
+        }
+    };
+    if w % 4 != 0 || h % 4 != 0 {
+        return out; // the databases hold such sizes without DXT
+    }
+    let whole = |(s, size): (&&[u8], (u32, u32))| s.get(..dxt_level_size(wide, size)).map(convert);
+    out.dxt = Some(Dxt { dxt5: wide, levels: stored.iter().zip(sizes).map_while(whole).collect() }).filter(|x| !x.levels.is_empty());
+    out
+}
+
+/// Name and picture of every texture.
+pub fn pictures(d: &[u8]) -> Result<Vec<(String, Picture)>> {
+    Ok(read(d)?.textures.into_iter().map(|t| (t.name.clone(), picture(d, &t))).collect())
+}
+
 pub fn read(d: &[u8]) -> Result<Dictionary> {
     let mut out = Dictionary::default();
     if d.len() < 28 || rd32(d, 0)? != 0x16 {
@@ -137,7 +252,7 @@ pub fn read(d: &[u8]) -> Result<Dictionary> {
         let b = p + 24; // body of the struct inside the native texture
         let platform = rd32(d, b)?;
         if platform == super::ps2::PLATFORM {
-            out.textures.push(super::ps2::read(d, p + 12, end)?);
+            out.textures.push(Texture { native: p..end, ..super::ps2::read(d, p + 12, end)? });
             p = end;
             continue;
         }
@@ -201,71 +316,9 @@ pub fn read(d: &[u8]) -> Result<Dictionary> {
         }
         let s = &d[data0..data0 + size0];
         tex.first_level = data0..data0 + size0;
-        let f = tex.d3d_format;
-        let n = w * h;
-        let name = tex.name.clone();
-        let bad = |what: &str| format!("texture '{name}': {what}");
-        const SHORT: &str = "pixel data is shorter than the image needs";
-        tex.image = match f {
-            0x3154_5844 => decode_dxt(s, w, h, 1)?, // 'DXT1'
-            0x3354_5844 => decode_dxt(s, w, h, 3)?,
-            0x3554_5844 => decode_dxt(s, w, h, 5)?,
-            0x3254_5844 | 0x3454_5844 => return Err(bad("DXT2/DXT4 (premultiplied alpha) is not supported")),
-            _ => {
-                // The data must be there before the image is allocated.
-                let need = if pal_type != 0 {
-                    if pal_type != 1 && depth == 4 { n.div_ceil(2) } else { n }
-                } else {
-                    match f {
-                        21 | 22 => n * 4,
-                        23..=26 | 51 => n * 2,
-                        50 => n,
-                        _ => return Err(bad(&format!("unsupported Direct3D format {f}"))),
-                    }
-                };
-                if size0 < need {
-                    return Err(bad(if pal_type != 0 { "palette indices are cut short" } else { SHORT }));
-                }
-                let mut img = ImageRGBA::new(w as u32, h as u32);
-                for (i, px) in img.pixels.chunks_exact_mut(4).enumerate() {
-                    let rgba: [u8; 4] = if pal_type != 0 {
-                        let four = pal_type != 1 && depth == 4;
-                        let idx = if !four {
-                            usize::from(s[i])
-                        } else {
-                            // Low nibble first, except for palette type 3.
-                            let high = (i & 1 == 1) != (pal_type == 3);
-                            usize::from(if high { s[i / 2] >> 4 } else { s[i / 2] & 15 })
-                        };
-                        let c = pal.get(4 * idx..4 * idx + 4).ok_or_else(|| bad("palette index out of range"))?;
-                        [c[2], c[1], c[0], c[3]]
-                    } else {
-                        match f {
-                            21 | 22 => [s[4 * i + 2], s[4 * i + 1], s[4 * i], if f == 21 { s[4 * i + 3] } else { 255 }],
-                            23..=26 => {
-                                let v = u16::from_le_bytes([s[2 * i], s[2 * i + 1]]);
-                                let c = u32::from(v);
-                                let five = |shift: u32| expand((c >> shift) & 31, 5);
-                                let four = |shift: u32| expand((c >> shift) & 15, 4);
-                                match f {
-                                    23 => {
-                                        let [r, g, b] = rgb565(v);
-                                        [r, g, b, 255]
-                                    }
-                                    24 => [five(10), five(5), five(0), 255],
-                                    25 => [five(10), five(5), five(0), if c & 0x8000 != 0 { 255 } else { 0 }],
-                                    _ => [four(8), four(4), four(0), four(12)],
-                                }
-                            }
-                            50 => [s[i], s[i], s[i], 255],
-                            _ => [s[2 * i], s[2 * i], s[2 * i], s[2 * i + 1]],
-                        }
-                    };
-                    px.copy_from_slice(&rgba);
-                }
-                img
-            }
-        };
+        tex.native = p..end;
+        tex.levels = levels;
+        tex.image = level_image(s, w, h, &tex, pal, depth)?;
         out.textures.push(tex);
         p = end;
     }

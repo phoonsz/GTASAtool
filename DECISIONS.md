@@ -1255,3 +1255,28 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
 - The stock database averages all channels weighted by alpha: RGB = sum(rgb * a) / sum(a), A = sum(a * a) / sum(a), each level from the one above. Hard cut-outs come out
   almost always the same as the stock levels; soft alpha a little more solid (alpha +3 of 255 at level 1, +13 at level 3), so the stock was probably not made with one rule. Average
   alpha error against 784 stock pictures, plain and by alpha: level 1 7.4 / 3.5, level 2 18.1 / 8.0, level 3 31.4 / 13.5. Opaque pictures do not change.
+
+## 138. Textures: DXT only, compressed once, from the original picture (2026-12-25)
+- Owner: DXT1 and DXT5, but without losing quality on the way as the phone version did (134).
+- dxt_enc.rs: the smallest plain squared error of the decoded block. No dithering, no weights. First candidate = the 1.4.2 encoder, so no block is worse. Then cluster fit
+  (all cuts of the pixels ordered along the main axis, each channel, the grey line and the line between the best end points); for fixed indices the best 5:6:5 end
+  points by the decoder's own rounding; indices and end points in turn until neither changes. DXT1 also with three colours, never the clear index in an opaque picture.
+  Alpha: both layouts, all end point pairs near the ends. Pixels outside a level smaller than 4x4 do not count.
+- PS2 pictures, RMSE 1.4.2 -> now: gta3 RGB 4.49 -> 4.12, alpha 1.58 -> 1.14; gta_int 4.55 -> 4.18, 1.53 -> 1.11; 0 of 10.3 million blocks worse. Ten times more
+  candidates give 0.2% less: the rest is the limit of DXT. The PS2 map takes 175 s instead of 16.
+- picture.rs: a picture carries its file's DXT data and smaller levels. DXT1 and DXT5 of a TXD are stored byte for byte, DXT3 keeps its colour halves; levels the file lacks are
+  made from the first one. The PS2's own smaller levels are read (729 textures, down to 8x8).
+- A row whose img= is the source's picture was "identical" and kept the game's copy: 1,587 of the PS2 map's rows were compressed worse there. Now stored again
+  when a new copy is closer; a second import changes nothing.
+- Alpha pictures are DXT5; DXT1 with holes only when the PC file is that (record 0x83F0: the PS3 does not know 0x83F1).
+
+## 139. `--exact LIMIT` / `exact=LIMIT`: pictures without DXT, off by default (2026-12-25)
+- The PS3 loader (0x7e1c4, 0x545c8, upload 0x550ec) shows right: DXT1, DXT5, RGB565 (0x8363, rows with format=8) and RGBA8888 (0x1401, format=1), the last two line by line
+  (0x77ee44 = 1). RGBA4444 is set up as swizzled but copied as it is; RGBA5551 has wrong smaller levels; LA8 and DXT1A have no format.
+- Video memory: in RGB565 and RGBA8888 every smaller level keeps the first one's line length (4 and 8 bytes a pixel with levels; DXT1 0.67, DXT5 1.33). The streaming
+  limit (0x2800000) counts pixels, not bytes.
+- Up to 256x256, as in the stock databases. All seven databases are opened by the same call (0x816c4).
+
+## 140. Added opaque pictures get no alphamode (2026-12-25)
+- Every added row was written with alphamode=2. The game turns on the alpha test for any alphamode and blending for 2, and the stock databases have it only on some rows
+  (gta3: 874 of 12,447). Now an added row has it only when its picture has alpha, as `replace` already did (73).

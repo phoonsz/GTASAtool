@@ -422,15 +422,21 @@ fn added_texture_row_has_png_and_img() {
     let image = gradient(4, 8);
     db.add("tex_new", image.clone(), Some(0x12345678)).unwrap();
     db.add("no_png", gradient(4, 4), None).unwrap();
+    let mut seen_through = gradient(4, 4);
+    seen_through.pixels[3] = 0;
+    db.add("with_alpha", seen_through, None).unwrap();
     db.save_as(&root.join("out")).unwrap();
     let out = text(root.join("out/db.txt"));
     let expected = format!(
-        "\"tex_new\" width=4 height=8 png=12345678 img={:08x} mipmode=0 alphamode=2",
+        "\"tex_new\" width=4 height=8 png=12345678 img={:08x} mipmode=0",
         db::image_hash(&image)
     );
     assert!(out.contains(&expected), "{out}");
     let row = out.lines().find(|l| l.starts_with("\"no_png\"")).unwrap();
     assert!(!row.contains("png=") && row.contains("img="));
+    // only a picture with alpha is drawn with the alpha test and blending (DECISIONS 140)
+    assert!(!row.contains("alphamode"));
+    assert!(out.lines().find(|l| l.starts_with("\"with_alpha\"")).unwrap().contains("alphamode=2"));
 }
 
 #[test]
@@ -881,6 +887,164 @@ fn ps3_rgba4444_is_written_as_big_endian_words() {
     assert_eq!(open(&root.join("out")).decode(0).unwrap().pixels, image.pixels);
 }
 
+/// A PC (Direct3D 9) dictionary of one DXT texture with the data of its levels.
+fn dxt_txd(name: &str, format: &[u8; 4], width: u16, height: u16, levels: &[Vec<u8>]) -> Vec<u8> {
+    let mut field = name.as_bytes().to_vec();
+    field.resize(32, 0);
+    let mut body = [9u32, 0].map(u32::to_le_bytes).concat();
+    body.extend(field);
+    body.extend([0u8; 32]);
+    body.extend(0x0200u32.to_le_bytes());
+    body.extend(format);
+    body.extend(width.to_le_bytes());
+    body.extend(height.to_le_bytes());
+    body.extend([16, levels.len() as u8, 4, 8]);
+    for l in levels {
+        body.extend((l.len() as u32).to_le_bytes());
+        body.extend(l);
+    }
+    let native = rw(0x15, &[rw(1, &body), rw(3, &[])].concat());
+    rw(0x16, &[rw(1, &1u32.to_le_bytes()), native].concat())
+}
+
+fn pictures(txd: &[u8]) -> gtacore::texture::picture::Picture {
+    gtacore::texture::txd::pictures(txd).unwrap().remove(0).1
+}
+
+/// The payload of the last record of a PS3 database.
+fn last_payload(dat: &[u8]) -> Vec<u8> {
+    let mut at = 0;
+    loop {
+        let end = at + 12 + be32(dat, at + 8) as usize;
+        if end == dat.len() {
+            return dat[at + 16..].to_vec();
+        }
+        at = end;
+    }
+}
+
+#[test]
+fn dxt_data_of_a_txd_is_stored_byte_for_byte() {
+    // blocks no encoder of ours makes: equal endpoints with mixed indices, three colours, index 3
+    let block = |n: u8| vec![n, 0x12, n.wrapping_mul(7), 0x34, 0x1B, n, 0xE4, 0x55];
+    let blocks = |from: u8, count: u8| (from..from + count).flat_map(block).collect::<Vec<u8>>();
+    let root = source("dxt_copied", "ps3");
+    let store = |picture, folder: &str| {
+        let mut db = open(&root.join("src"));
+        db.add_picture("tex", picture, None).unwrap();
+        db.save_as(&root.join(folder)).unwrap();
+        (last_payload(&read(root.join(folder).join("db.ps3.dat"))), open(&root.join(folder)))
+    };
+    // every level is in the file: 8x8, 4x4, 2x2, 1x1
+    let all = [blocks(1, 4), blocks(5, 1), blocks(6, 1), blocks(7, 1)];
+    let whole = pictures(&dxt_txd("tex", b"DXT1", 8, 8, &all));
+    assert_eq!(store(whole.clone(), "whole").0, all.concat());
+    // the levels it lacks are made from the first one
+    let (part, db) = store(pictures(&dxt_txd("tex", b"DXT1", 8, 8, &all[..2])), "part");
+    assert_eq!(part.len(), all.concat().len());
+    assert_eq!(part[..40], all.concat()[..40]);
+    assert_eq!(db.decode(db.find_by_name("tex").unwrap()).unwrap(), whole.image);
+    // DXT3: the colour halves stay in every level
+    let wide: Vec<Vec<u8>> = all.iter().map(|l| l.chunks(8).flat_map(|b| [&[0x0F, 0xF0, 0x73, 0x21, 0, 0xFF, 0x10, 0x32][..], b].concat()).collect()).collect();
+    let (stored, _) = store(pictures(&dxt_txd("tex", b"DXT3", 8, 8, &wide)), "dxt3");
+    assert_eq!(stored.len(), 2 * all.concat().len());
+    assert!(stored.chunks(16).zip(wide.concat().chunks(16)).all(|(a, b)| a[8..] == b[8..]));
+    let (stored, _) = store(pictures(&dxt_txd("tex", b"DXT5", 8, 8, &wide)), "dxt5");
+    assert_eq!(stored, wide.concat());
+    // the phone's other formats do not get DXT
+    let mut phone = open(&source("dxt_copied_etc", "etc").join("src"));
+    phone.add_picture("tex", whole, None).unwrap();
+    let out = root.join("phone");
+    phone.save_as(&out).unwrap();
+    assert_eq!(open(&out).encoding_of(phone.entries.len() - 1, "etc"), Some(0x1401));
+}
+
+#[test]
+fn levels_a_picture_brings_are_used_and_the_rest_come_from_the_first() {
+    let root = source("own_levels", "ps3");
+    let solid = |w: u32, v: u8| ImageRGBA { width: w, height: w, pixels: [v, v, v, 255].repeat((w * w) as usize) };
+    let picture = gtacore::texture::picture::Picture { image: solid(16, 0), mips: vec![solid(8, 255)], dxt: None };
+    let mut db = open(&root.join("src"));
+    db.add_picture("tex", picture, None).unwrap();
+    db.save_as(&root.join("out")).unwrap();
+    let payload = last_payload(&read(root.join("out/db.ps3.dat")));
+    let shade = |from: usize, w: u32| gtacore::texture::codec::decode_dxt1(&payload[from..], w, w, Endian::Little).unwrap().pixels[0];
+    assert_eq!((shade(0, 16), shade(128, 8), shade(160, 4), shade(168, 2)), (0, 255, 0, 0));
+}
+
+#[test]
+fn a_worse_copy_of_the_same_picture_is_stored_again_once() {
+    let root = source("held_worse", "ps3");
+    let image = confetti(16, 16);
+    let mut db = open(&root.join("src"));
+    // the copy in the database: compressed from a picture that is a little off
+    let mut off = image.clone();
+    off.pixels.chunks_exact_mut(4).for_each(|p| p[0] = p[0].saturating_add(40));
+    db.replace(0, off, None).unwrap();
+    db.save_as(&root.join("bad")).unwrap();
+    let mut db = open(&root.join("bad"));
+    let picture = image.into();
+    assert_eq!(db.held_worse(&[(0, &picture)]), [true]);
+    db.replace_picture(0, picture.clone(), None).unwrap();
+    db.save_as(&root.join("good")).unwrap();
+    assert_eq!(open(&root.join("good")).held_worse(&[(0, &picture)]), [false]);
+}
+
+/// Blocks of many colours, which DXT cannot hold.
+fn confetti(width: u32, height: u32) -> ImageRGBA {
+    let mut image = make_image(width, height, 0);
+    for (i, p) in image.pixels.chunks_exact_mut(4).enumerate() {
+        let n = (i as u32).wrapping_mul(2_654_435_761) >> 13;
+        p.copy_from_slice(&[(n & 1) as u8 * 200, (n >> 1 & 1) as u8 * 200, (n >> 2 & 1) as u8 * 200, 255]);
+    }
+    image
+}
+
+#[test]
+fn pictures_dxt_spoils_are_stored_without_it() {
+    let root = temp("exact");
+    let specs: Vec<Spec> = ["plain", "signs", "neon", "wide", "old"].map(|n| (n, gradient(16, 16))).into();
+    write_database(&root.join("src"), "db", "ps3", &specs, true);
+    let mut db = open(&root.join("src"));
+    let mut neon = confetti(16, 16);
+    neon.pixels[3] = 0;
+    db.replace(0, gradient(16, 16), None).unwrap();
+    db.replace(1, confetti(32, 16), None).unwrap();
+    db.replace(2, neon.clone(), None).unwrap();
+    db.replace(3, confetti(512, 256), None).unwrap();
+    let done = db.keep_exact(6.0);
+    assert_eq!((done.rgb565, done.rgba8888), (vec![1], vec![2]));
+    assert_eq!(done.kept.iter().map(|k| k.0).collect::<Vec<_>>(), [3]); // larger than any the game has
+    // the smaller levels keep the line length in video memory, not in the file
+    let (mut file, mut video) = (0, 0);
+    for n in 0..6 {
+        let (w, h) = ((32usize >> n).max(1), (16usize >> n).max(1));
+        file += 2 * w * h - w.div_ceil(4) * h.div_ceil(4) * 8;
+        video += 2 * 32 * h - w.div_ceil(4) * h.div_ceil(4) * 8;
+    }
+    for n in 0..5 {
+        let w = 16usize >> n;
+        file += 4 * w * w - w.div_ceil(4) * w.div_ceil(4) * 16;
+        video += 4 * 16 * w - w.div_ceil(4) * w.div_ceil(4) * 16;
+    }
+    assert_eq!((done.file_bytes, done.video_bytes), (file, video));
+    db.save_as(&root.join("out")).unwrap();
+    let out = open(&root.join("out"));
+    let encodings: Vec<_> = (0..5).map(|i| out.encoding_of(i, "ps3").unwrap()).collect();
+    assert_eq!(encodings[..4], [0x83F0, 0x8363, 0x1401, 0x83F0]);
+    assert_eq!(out.property_of(1, "format").as_deref(), Some("8"));
+    assert_eq!(out.property_of(2, "format").as_deref(), Some("1"));
+    assert_eq!(out.property_of(0, "format"), None);
+    // 565 is within half a step (5 bits: 4 of 255), 8888 exact
+    let signs = out.decode(1).unwrap().pixels;
+    assert!(signs.iter().zip(&confetti(32, 16).pixels).all(|(a, b)| a.abs_diff(*b) <= 4));
+    assert_eq!(out.decode(2).unwrap(), neon);
+    // the mobile platforms store pictures in another way
+    let mut mobile = open(&source("exact_mobile", "dxt").join("src"));
+    mobile.replace(0, confetti(4, 4), None).unwrap();
+    assert_eq!(mobile.keep_exact(0.0), db::Exact::default());
+}
+
 #[test]
 fn the_text_file_keeps_its_line_ends() {
     for (test, end) in [("ends_lf", "\n"), ("ends_crlf", "\r\n")] {
@@ -1023,7 +1187,7 @@ fn ps3_import_gives_every_txd_the_row_the_game_reads() {
         files.push(root.join(format!("{txd}.txd")));
         fs::write(files.last().unwrap(), pc_txd(name, [v, v, v, 255, v, v, v, 255])).unwrap();
     }
-    let plan = gtacore::import::ps3::plan_full(&usrdir, &files, false, false, true, false, Default::default()).unwrap();
+    let plan = gtacore::import::ps3::plan_full(&usrdir, &files, false, false, true, false, Default::default(), None).unwrap();
     gtacore::import::ps3::apply(&plan).unwrap();
     let db = TextureDatabase::open(&dir.join("gta3.txt")).unwrap();
     // GetTexture (PS3 0x81ef0): NAME, then NAME_<txd> when a row on the way to NAME's picture has hassibling.
@@ -1103,7 +1267,7 @@ fn ps3_import_gives_a_txd_the_picture_of_its_parent() {
         files.push(root.join(format!("{txd}.txd")));
         fs::write(files.last().unwrap(), pc_txd("roof", [v, v, v, 255, v, v, v, 255])).unwrap();
     }
-    let plan = gtacore::import::ps3::plan_full(&usrdir, &files, false, false, true, false, Default::default()).unwrap();
+    let plan = gtacore::import::ps3::plan_full(&usrdir, &files, false, false, true, false, Default::default(), None).unwrap();
     gtacore::import::ps3::apply(&plan).unwrap();
     let db = TextureDatabase::open(&dir.join("gta3.txt")).unwrap();
     let pixel = |name: &str| db.decode(db.find_by_name(name).unwrap_or_else(|| panic!("{name}: {}", plan.report()))).unwrap().pixels[0];
@@ -1123,7 +1287,7 @@ fn ps3_import_of_a_new_txd_keeps_the_game_picture_of_a_shared_name() {
     archive.add("a.dff", clump).unwrap();
     fs::write(usrdir.join("texdb/gta3.img"), archive.build().unwrap()).unwrap();
     fs::write(root.join("arena.txd"), pc_txd("wall", [250, 10, 10, 255, 250, 10, 10, 255])).unwrap();
-    let plan = gtacore::import::ps3::plan_full(&usrdir, &[root.join("arena.txd")], false, false, false, true, Default::default()).unwrap();
+    let plan = gtacore::import::ps3::plan_full(&usrdir, &[root.join("arena.txd")], false, false, false, true, Default::default(), None).unwrap();
     gtacore::import::ps3::apply(&plan).unwrap();
     let db = TextureDatabase::open(&usrdir.join("texdb/gta3/gta3.txt")).unwrap();
     let base = db.find_by_name("wall").unwrap();

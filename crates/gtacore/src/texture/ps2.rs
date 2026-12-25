@@ -31,8 +31,22 @@ fn colour(c: &[u8]) -> [u8; 4] {
     [c[0], c[1], c[2], (u32::from(c[3]) * 255 / 128).min(255) as u8]
 }
 
+/// What the levels of a texture share.
+struct Raster<'a> {
+    width: usize,
+    height: usize,
+    depth: usize,
+    format: u32,
+    name: String,
+    mask: String,
+    /// The upload packets of the levels, one after the other, then the palette's.
+    data: &'a [u8],
+    /// Where the palette's packet begins.
+    pixel_bytes: usize,
+}
+
 /// `p..end` is the body of one native texture chunk (0x15).
-pub(super) fn read(d: &[u8], p: usize, end: usize) -> Result<Texture> {
+fn raster(d: &[u8], p: usize, end: usize) -> Result<Raster<'_>> {
     let (_, platform_end) = chunk(d, p, end)?;
     let (name_at, name_end) = chunk(d, platform_end, end)?;
     let (mask_at, mask_end) = chunk(d, name_end, end)?;
@@ -58,10 +72,15 @@ pub(super) fn read(d: &[u8], p: usize, end: usize) -> Result<Texture> {
     if !matches!(depth, 4 | 8 | 32) || (format & 0x0F00 != 0x0500 && !short_palette) {
         return Err(bad(&format!("unsupported PS2 raster format 0x{format:X}, depth {depth}")));
     }
-    let s = &d[data..data_end];
-    if s.len() < GIF {
-        return Err(bad("pixel data is cut short"));
-    }
+    Ok(Raster { width: w, height: h, depth, format, mask: text(&d[mask_at..mask_end]), name, data: &d[data..data_end], pixel_bytes })
+}
+
+/// The level of `w` x `h` whose packet is at `at`.
+fn level(r: &Raster, at: usize, w: usize, h: usize) -> Result<ImageRGBA> {
+    let bad = |what: &str| format!("texture '{}': {what}", r.name);
+    let depth = r.depth;
+    let short_palette = r.format & 0x0F00 == 0x0100 && depth != 32;
+    let s = r.data.get(at..).filter(|s| s.len() >= GIF).ok_or_else(|| bad("pixel data is cut short"))?;
     // TRXREG width and height inside the upload packet. A swizzled image is uploaded at half the size of its storage
     // area, which small textures pad (a 16x16 one is stored 32 wide: radar icons in hud.txd).
     let (uw, uh) = (crate::rd32(s, 32) as usize, crate::rd32(s, 36) as usize);
@@ -80,9 +99,9 @@ pub(super) fn read(d: &[u8], p: usize, end: usize) -> Result<Texture> {
         }
     } else {
         let entries = 1usize << depth;
-        let at = pixel_bytes.checked_add(GIF).ok_or_else(|| bad("bad pixel size"))?;
+        let at = r.pixel_bytes.checked_add(GIF).ok_or_else(|| bad("bad pixel size"))?;
         let entry = if short_palette { 2 } else { 4 };
-        let pal = s.get(at..at + entry * entries).ok_or_else(|| bad("palette is cut short"))?;
+        let pal = r.data.get(at..at + entry * entries).ok_or_else(|| bad("palette is cut short"))?;
         // Indices as one byte each, in stored order (low nibble first).
         let stored: Vec<u8> = if depth == 8 { pixels.to_vec() } else { pixels.iter().flat_map(|&b| [b & 15, b >> 4]).collect() };
         for (i, out) in image.pixels.chunks_exact_mut(4).enumerate() {
@@ -100,16 +119,40 @@ pub(super) fn read(d: &[u8], p: usize, end: usize) -> Result<Texture> {
             });
         }
     }
-    let has_alpha = image.pixels.chunks_exact(4).any(|c| c[3] != 255);
+    Ok(image)
+}
+
+pub(super) fn read(d: &[u8], p: usize, end: usize) -> Result<Texture> {
+    let r = raster(d, p, end)?;
+    let image = level(&r, 0, r.width, r.height)?;
     Ok(Texture {
-        name,
-        mask: text(&d[mask_at..mask_end]),
+        has_alpha: image.has_alpha(),
+        name: r.name,
+        mask: r.mask,
         image,
-        has_alpha,
         d3d_format: 21, // reported as the 8888 it is decoded to
-        raster_flags: format,
-        first_level: 0..0,
+        raster_flags: r.format,
+        ..Default::default()
     })
+}
+
+/// The levels after the first one, as far as the file has them.
+pub(super) fn smaller_levels(d: &[u8], p: usize, end: usize) -> Vec<ImageRGBA> {
+    let Ok(r) = raster(d, p, end) else { return Vec::new() };
+    // how long a level is stands in its packet
+    let after = |at: usize| Some(at + GIF + (crate::rd32(r.data.get(at..at + GIF)?, 64) as usize & 0x7FFF) * 16);
+    let (mut out, mut size, mut at) = (Vec::new(), (r.width as u32, r.height as u32), 0);
+    while size != (1, 1) {
+        let Some(next) = after(at).filter(|&n| n + GIF < r.pixel_bytes) else { break };
+        (at, size) = (next, super::picture::half(size));
+        // some small textures end their chain with an empty packet
+        if after(at).is_none_or(|n| n <= at + GIF || n > r.pixel_bytes) {
+            break;
+        }
+        let Ok(image) = level(&r, at, size.0 as usize, size.1 as usize) else { break };
+        out.push(image);
+    }
+    out
 }
 
 // Stored GS alpha for a decoded one; the inverse of `colour`.

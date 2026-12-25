@@ -15,7 +15,7 @@ use crate::data::minfo::GameFiles;
 use crate::Result;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModLine {
     pub name: String,
     pub whole_map: bool,
@@ -23,7 +23,14 @@ pub struct ModLine {
     pub with_ipl: bool,
     pub copy: bool,
     pub new_map: bool,
+    /// `exact=LIMIT`: pictures DXT changes by more than LIMIT go in without it (DECISIONS 139).
+    pub exact: Option<f64>,
     pub paths: Vec<PathBuf>,
+}
+
+/// The LIMIT of `--exact` and `exact=`: a mean difference, 0..255.
+pub fn read_limit(text: &str) -> Result<f64> {
+    text.parse::<f64>().ok().filter(|l| (0.0..=255.0).contains(l)).ok_or_else(|| format!("exact needs a number from 0 to 255, not {text}"))
 }
 
 pub fn read_list(text: &str, base: &Path) -> Result<Vec<ModLine>> {
@@ -44,6 +51,7 @@ pub fn read_list(text: &str, base: &Path) -> Result<Vec<ModLine>> {
             with_ipl: false,
             copy: false,
             new_map: false,
+            exact: None,
             paths: f[2..].iter().filter(|p| !p.is_empty()).map(|p| base.join(p)).collect(),
         };
         for o in f[1].split_whitespace() {
@@ -54,7 +62,10 @@ pub fn read_list(text: &str, base: &Path) -> Result<Vec<ModLine>> {
                 "copy" => m.copy = true,
                 "new-map" => m.new_map = true,
                 "-" => {}
-                _ => return Err(format!("list line {}: unknown option {o}", n + 1)),
+                _ => match o.strip_prefix("exact=") {
+                    Some(limit) => m.exact = Some(read_limit(limit).map_err(|e| format!("list line {}: {e}", n + 1))?),
+                    None => return Err(format!("list line {}: unknown option {o}", n + 1)),
+                },
             }
         }
         if let Some(p) = m.paths.iter().find(|p| !p.exists()) {
@@ -250,7 +261,7 @@ pub fn build(usrdir: &Path, list: &[ModLine], out: &Path, work: &Path, mapcache:
             report += &text;
             paths = sources;
         }
-        let plan = crate::import::ps3::plan_full(&stage, &paths, m.allow_resize, m.with_ipl, m.whole_map, m.new_map, Default::default())?;
+        let plan = crate::import::ps3::plan_full(&stage, &paths, m.allow_resize, m.with_ipl, m.whole_map, m.new_map, Default::default(), m.exact)?;
         report += &plan.summary();
         crate::import::ps3::apply_with(&plan, false)?;
         let csv = out.join(format!("build-{}.csv", m.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")));
@@ -359,7 +370,7 @@ mod tests {
         std::fs::write(from.join("m.ipl"), "inst\n101, sky, 0, 1, 2, 3, 0, 0, 0, 1, -1\nend\n").unwrap();
         std::fs::write(from.join("plugin.asi"), "x").unwrap();
         std::fs::write(from.join("m.col"), "x").unwrap();
-        let m = ModLine { name: "My Map".into(), whole_map: false, allow_resize: false, with_ipl: false, copy: false, new_map: true, paths: vec![from.clone()] };
+        let m = ModLine { name: "My Map".into(), whole_map: false, allow_resize: false, with_ipl: false, copy: false, new_map: true, exact: None, paths: vec![from.clone()] };
         let (report, sources) = new_map(&stage, &m).unwrap();
         assert!(report.contains("not used on the PS3: plugin.asi"), "{report}");
         assert_eq!(sources, vec![from.join("m.col")]);
@@ -386,6 +397,9 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert!(l[0].whole_map && l[0].allow_resize && !l[0].copy && l[0].paths.len() == 2);
         assert!(l[1].copy && l[1].name == "grass");
+        assert_eq!(l[0].exact, None);
+        assert_eq!(read_list("x | whole-map exact=4.5 | .", &dir).unwrap()[0].exact, Some(4.5));
+        assert!(read_list("x | exact=much | .", &dir).is_err());
         assert!(read_list("x | fast | .", &dir).is_err());
         assert!(read_list("x | - | no/such/folder/here", &dir).is_err());
     }

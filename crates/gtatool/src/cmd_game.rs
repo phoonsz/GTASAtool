@@ -3,10 +3,10 @@
 use gtacore::Result;
 use std::path::Path;
 
-pub fn import(usrdir: &Path, sources: &[String], dry_run: bool, allow_resize: bool, with_ipl: bool, whole_map: bool, uv2_in_weights: bool) -> Result<u8> {
+pub fn import(usrdir: &Path, sources: &[String], dry_run: bool, allow_resize: bool, with_ipl: bool, whole_map: bool, uv2_in_weights: bool, exact: Option<f64>) -> Result<u8> {
     let sources: Vec<_> = sources.iter().map(std::path::PathBuf::from).collect();
     let prepare = gtacore::model::convert::PrepareOptions { uv2_in_weights, ..Default::default() };
-    let plan = gtacore::import::ps3::plan_full(usrdir, &sources, allow_resize, with_ipl, whole_map, false, prepare)?;
+    let plan = gtacore::import::ps3::plan_full(usrdir, &sources, allow_resize, with_ipl, whole_map, false, prepare, exact)?;
     let report = Path::new("ps3-import-report.csv");
     std::fs::write(report, plan.report()).map_err(|e| format!("{}: {e}", report.display()))?;
     print!("{}", plan.summary());

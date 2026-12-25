@@ -6,6 +6,7 @@ use super::*;
 fn encode_as(how: StoreAs, level: &ImageRGBA) -> (u16, Vec<u8>) {
     match how {
         StoreAs::Rgba4444 => (ENC_RGBA4444, encode_4444(level)),
+        StoreAs::Rgb565 => (ENC_RGB565, encode_565(level)),
         StoreAs::Dxt1 => (ENC_DXT1, encode_dxt_level(level, false)),
         StoreAs::Dxt5 => (ENC_DXT5, encode_dxt_level(level, true)),
         StoreAs::Rgba8888 | StoreAs::Auto => (ENC_RGBA8888, level.pixels.clone()),
@@ -31,24 +32,38 @@ fn encoded_record(p: &PlatformInfo, e: &TextureEntry) -> Option<Result<Vec<u8>>>
     if matches!(how, StoreAs::Dxt1 | StoreAs::Dxt5) && (img.width % 4 != 0 || img.height % 4 != 0) {
         how = StoreAs::Rgba8888;
     }
-    if let Some((dxt5, _)) = &e.blocks {
-        how = if *dxt5 { StoreAs::Dxt5 } else { StoreAs::Dxt1 };
-    }
-    let encode = |level: &ImageRGBA| encode_as(how, level);
-    let (encoding, mut payload) = match &e.blocks {
-        Some((dxt5, data)) => (if *dxt5 { ENC_DXT5 } else { ENC_DXT1 }, data.clone()),
-        None => encode(img),
+    // The picture's own DXT data is stored as it is, unless another format was asked for.
+    let own = e.blocks.as_ref().filter(|b| e.store_as == StoreAs::Auto || e.store_as == if b.dxt5 { StoreAs::Dxt5 } else { StoreAs::Dxt1 });
+    // Only the platforms that show DXT get it.
+    let own = own.filter(|_| p.has_ps3_layout() || p.tag.eq_ignore_ascii_case("dxt")).and_then(|b| Some((b, b.levels.first()?)));
+    let (encoding, mut payload) = match own {
+        Some((b, data)) => (if b.dxt5 { ENC_DXT5 } else { ENC_DXT1 }, data.clone()),
+        None => encode_as(how, img),
     };
     // The row decides: no mipmode (or 1) means the game expects the chain down to 1x1.
     let chain = p.has_ps3_layout() && text::get_int_property(&e.line, "mipmode", 1) != 0;
     if chain {
-        for level in mip_chain(img) {
-            payload.extend(encode(&level).1);
+        // The levels the picture came with; the others are made from its first one, never from a compressed copy.
+        let made = std::cell::OnceCell::new();
+        let made = |n: usize| &made.get_or_init(|| mip_chain(img))[n - 1];
+        let mut size = (img.width, img.height);
+        for n in 1.. {
+            if size == (1, 1) {
+                break;
+            }
+            size = half(size);
+            match own {
+                Some((b, _)) => match b.levels.get(n).filter(|l| l.len() == dxt_level_size(b.dxt5, size)) {
+                    Some(level) => payload.extend_from_slice(level),
+                    None => payload.extend(encode_like(b, img.has_alpha(), made(n))),
+                },
+                None => payload.extend(encode_as(how, e.mips.get(n - 1).filter(|m| (m.width, m.height) == size).unwrap_or_else(|| made(n))).1),
+            }
         }
     }
-    // encode_4444 writes little-endian words and PS3 reads them big-endian; DXT stays little-endian on PS3.
-    let big_4444 = how == StoreAs::Rgba4444 && p.endian == Endian::Big;
-    if how != StoreAs::Rgba8888 && p.is_xbox360() || big_4444 && !p.is_xbox360() {
+    // The 16 bit encoders write little-endian words and PS3 reads them big-endian; DXT stays little-endian on PS3.
+    let big_words = own.is_none() && matches!(how, StoreAs::Rgba4444 | StoreAs::Rgb565) && p.endian == Endian::Big;
+    if (own.is_some() || how != StoreAs::Rgba8888) && p.is_xbox360() || big_words && !p.is_xbox360() {
         swap_texel_words(&mut payload);
     }
     // PS3 stores 2 * height (mip bit 0 = no mip chain); the others store the plain height.

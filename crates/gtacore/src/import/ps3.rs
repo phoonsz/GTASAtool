@@ -4,7 +4,8 @@ use crate::archive::img;
 use crate::model::{convert, mesh};
 use crate::ops::{self, lower};
 use crate::texture::db::{image_hash, TextureDatabase};
-use crate::texture::{txd, ImageRGBA};
+use crate::texture::picture::Picture;
+use crate::texture::{difference, txd, ImageRGBA};
 use crate::import::adapt;
 use crate::{par, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -41,6 +42,8 @@ pub struct Plan {
     files: Vec<(PathBuf, Vec<u8>)>,
     /// status,where,name,detail
     lines: Vec<[String; 4]>,
+    /// Per database, when `keep_exact` was asked for.
+    exact: Vec<(&'static str, crate::texture::db::Exact)>,
 }
 
 impl Plan {
@@ -62,6 +65,18 @@ impl Plan {
         for d in self.databases.iter().filter(|d| d.changed > 0) {
             s += &format!("texdb {}: {} texture(s) replaced or added\n", d.name, d.changed);
         }
+        for (name, e) in &self.exact {
+            let mb = |bytes: usize| bytes as f64 / f64::from(1 << 20);
+            s += &format!(
+                "texdb {name}: {} picture(s) stored without DXT (RGB565 {}, RGBA8888 {}): {:.1} MB more in the file, {:.1} MB more video memory if all were loaded; {} too large for it\n",
+                e.rgb565.len() + e.rgba8888.len(),
+                e.rgb565.len(),
+                e.rgba8888.len(),
+                mb(e.file_bytes),
+                mb(e.video_bytes),
+                e.kept.len()
+            );
+        }
         if !self.files.is_empty() {
             s += &format!("{} data file(s) written (IDE, IPL, paths)\n", self.files.len());
         }
@@ -74,6 +89,7 @@ impl Plan {
             ("missing texture", "texture(s) the models need and nobody has (see the report)"),
             ("case variants", "texture name(s) models spell in more than one way; only one spelling is found (see the report)"),
             ("identical", "already identical"),
+            ("stored again", "texture(s) the game holds compressed worse, stored again from the source"),
             ("new file", "file(s) not in the game, skipped"),
             ("ipl dropped", "IPL file(s) lost placements of models the game lacks (see the report)"),
             ("ipl", "IPL file(s) not imported (the game keeps its own map; the CLI has --with-ipl)"),
@@ -89,6 +105,23 @@ impl Plan {
             }
         }
         s
+    }
+
+    /// Pictures that DXT would change by more than `limit` go in without it (DECISIONS 139).
+    fn keep_exact(&mut self, limit: f64) {
+        for k in 0..self.databases.len() {
+            let d = &mut self.databases[k];
+            let done = d.data.keep_exact(limit);
+            let (at, name) = (d.name, |d: &Database, i: usize| d.data.entries[i].name.clone());
+            let mut notes = Vec::new();
+            notes.extend(done.rgb565.iter().map(|&i| ("exact", name(d, i), "stored as RGB565".to_string())));
+            notes.extend(done.rgba8888.iter().map(|&i| ("exact", name(d, i), "stored as RGBA8888".to_string())));
+            notes.extend(done.kept.iter().map(|&(i, off)| ("not exact", name(d, i), format!("{off:.1} of 255 off, but too large to store without DXT"))));
+            for (status, name, detail) in notes {
+                self.note(status, at, &name, detail);
+            }
+            self.exact.push((at, done));
+        }
     }
 
     /// The whole plan as CSV.
@@ -465,9 +498,10 @@ fn whole_map_files(plan: &mut Plan, usrdir: &Path, all: &[Item]) -> Result<Whole
 
 /// `plan` with conversion options (e.g. `uv2_in_weights`, DECISIONS 95) and `whole_map` (see `WholeMap`).
 pub fn plan_with(usrdir: &Path, sources: &[PathBuf], allow_resize: bool, with_ipl: bool, prepare: convert::PrepareOptions) -> Result<Plan> {
-    plan_full(usrdir, sources, allow_resize, with_ipl, false, false, prepare)
+    plan_full(usrdir, sources, allow_resize, with_ipl, false, false, prepare, None)
 }
 
+/// `exact`: pictures that DXT would change by more than this (mean, 0..255) go in without it (DECISIONS 139).
 pub fn plan_full(
     usrdir: &Path,
     sources: &[PathBuf],
@@ -476,10 +510,11 @@ pub fn plan_full(
     whole_map: bool,
     add_new: bool,
     prepare: convert::PrepareOptions,
+    exact: Option<f64>,
 ) -> Result<Plan> {
     let with_ipl = with_ipl || whole_map;
     let texdb = usrdir.join("texdb");
-    let mut plan = Plan { archives: Vec::new(), databases: Vec::new(), files: Vec::new(), lines: Vec::new() };
+    let mut plan = Plan { archives: Vec::new(), databases: Vec::new(), files: Vec::new(), lines: Vec::new(), exact: Vec::new() };
     for (name, database) in IMAGES {
         let path = texdb.join(name);
         if path.is_file() {
@@ -721,18 +756,18 @@ pub fn plan_full(
 
     // (database, row holding the picture) -> every source picture that ends there: (TXD name, image, whether a PS2
     // TXD gave it, the row the TXD matched: the picture row itself or an affiliate pointing to it).
-    let mut rows: BTreeMap<(usize, usize), Vec<(String, ImageRGBA, bool, usize)>> = BTreeMap::new();
-    let mut new_txd: Vec<(usize, usize, String, ImageRGBA)> = Vec::new();
+    let mut rows: BTreeMap<(usize, usize), Vec<(String, Picture, bool, usize)>> = BTreeMap::new();
+    let mut new_txd: Vec<(usize, usize, String, Picture)> = Vec::new();
     // name -> (TXD, picture) of every source that has it
-    let mut missing: BTreeMap<(String, &'static str), Vec<(String, ImageRGBA)>> = BTreeMap::new();
+    let mut missing: BTreeMap<(String, &'static str), Vec<(String, Picture)>> = BTreeMap::new();
     let mut to_mark: Vec<(usize, usize)> = Vec::new();
     let txds = txd_names(usrdir, &plan.files);
     // A TXD's own textures, and the pictures of the TXDs others borrow from.
     let mut holds: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut lent: BTreeMap<(String, String), (ImageRGBA, bool)> = BTreeMap::new();
+    let mut lent: BTreeMap<(String, String), (Picture, bool)> = BTreeMap::new();
     let lenders: BTreeSet<&String> = if whole_map { txds.parent.values().collect() } else { BTreeSet::new() };
     let dictionaries: Vec<&Item> = all.iter().filter(|i| lower(&i.name).ends_with(".txd")).collect();
-    let read = |item: &&Item| item.read().and_then(|b| Ok((crate::identify::file_origin(&item.name, &b) == Some("PS2"), txd::read(&b)?)));
+    let read = |item: &&Item| item.read().and_then(|b| Ok((crate::identify::file_origin(&item.name, &b) == Some("PS2"), txd::pictures(&b)?)));
     for (&item, found) in dictionaries.chunks(par::BATCH).flat_map(|batch| batch.iter().zip(par::map(batch, read))) {
         let stem = item.name[..item.name.len() - 4].to_string();
         // The TXD's name as the game writes it into NAME_<txd> (DECISIONS 130).
@@ -744,19 +779,19 @@ pub fn plan_full(
                 continue;
             }
         };
-        for t in dict.textures {
-            let (short, long) = (lower(&t.name), lower(&format!("{stem}_{}", t.name)));
+        for (called, t) in dict {
+            let (short, long) = (lower(&called), lower(&format!("{stem}_{}", called)));
             if whole_map {
                 holds.insert((lower(&stem), short.clone()));
                 if lenders.contains(&lower(&stem)) {
-                    lent.insert((lower(&stem), short.clone()), (t.image.clone(), is_ps2));
+                    lent.insert((lower(&stem), short.clone()), (t.clone(), is_ps2));
                 }
             }
             let own = IMAGES.iter().find(|(n, _)| *n == item.origin);
             let mut found = false;
             for database in IMAGES.iter().map(|i| i.1).filter(|d| own.is_none_or(|o| o.1 == *d)) {
                 if needed.contains_key(&(short.clone(), database)) {
-                    missing.entry((short.clone(), database)).or_default().push((txd.clone(), t.image.clone()));
+                    missing.entry((short.clone(), database)).or_default().push((txd.clone(), t.clone()));
                     found = true;
                 }
             }
@@ -780,22 +815,22 @@ pub fn plan_full(
                     to_mark.extend(mark.map(|base| (k, base)));
                     if add_new {
                         // A TXD the mod brings: the game's row stays for the game's TXDs (DECISIONS 109).
-                        new_txd.push((k, row, txd.clone(), t.image.clone()));
+                        new_txd.push((k, row, txd.clone(), t.clone()));
                         continue;
                     }
                     // An affiliate has no picture of its own: its TXD's picture goes with the row it points to (DECISIONS 108).
                     let Some(root) = (if d.data.is_affiliate(row) { d.data.affiliate_root_of(row) } else { Some(row) }) else {
-                        broken.push((d.name, t.name.clone()));
+                        broken.push((d.name, called.clone()));
                         continue;
                     };
-                    rows.entry((k, root)).or_default().push((txd.clone(), t.image.clone(), is_ps2, row));
+                    rows.entry((k, root)).or_default().push((txd.clone(), t.clone(), is_ps2, row));
                 }
             }
             for (at, name) in broken.drain(..) {
                 plan.note("failed", at, &name, "the game's row points to a missing row");
             }
             if !found {
-                plan.note("unused texture", &item.name, &t.name, "not in the database and no imported model asks for it");
+                plan.note("unused texture", &item.name, &called, "not in the database and no imported model asks for it");
             }
         }
     }
@@ -828,7 +863,7 @@ pub fn plan_full(
     for (k, row, stem, image) in new_txd {
         let d = &plan.databases[k];
         let root = if d.data.is_affiliate(row) { d.data.affiliate_root_of(row) } else { Some(row) };
-        let same = root.is_some_and(|r| d.data.entries[r].line.contains(&format!("img={:08x}", image_hash(&image))));
+        let same = root.is_some_and(|r| d.data.entries[r].line.contains(&format!("img={:08x}", image_hash(&image.image))));
         let (at, name) = (d.name, d.data.entries[row].name.clone());
         if same {
             plan.note("identical", at, &name, format!("{stem}.txd"));
@@ -836,10 +871,11 @@ pub fn plan_full(
             add_child(&mut plan, k, row, &name, &stem, &image)?;
         }
     }
+    let mut made_from_these: Vec<(usize, usize, Picture)> = Vec::new();
     for ((k, row), sources) in rows {
         let (at, name) = (plan.databases[k].name, plan.databases[k].data.entries[row].name.clone());
         // Distinct pictures, the one most TXDs give first (ties: the first read).
-        let mut pictures: Vec<(ImageRGBA, Vec<(String, usize)>, bool)> = Vec::new();
+        let mut pictures: Vec<(Picture, Vec<(String, usize)>, bool)> = Vec::new();
         for (stem, image, ps2, own) in sources {
             match pictures.iter_mut().find(|p| p.0 == image) {
                 Some(p) => {
@@ -850,7 +886,7 @@ pub fn plan_full(
             }
         }
         // A row NAME_<txd> is first of all that TXD's own: the others that point to it can get rows, it cannot (DECISIONS 130).
-        let owns = |p: &(ImageRGBA, Vec<(String, usize)>, bool)| p.1.iter().any(|(stem, own)| *own == row && name.ends_with(&format!("_{stem}")));
+        let owns = |p: &(Picture, Vec<(String, usize)>, bool)| p.1.iter().any(|(stem, own)| *own == row && name.ends_with(&format!("_{stem}")));
         pictures.sort_by_key(|p| std::cmp::Reverse((owns(p), p.1.len())));
         // A row already named NAME_<txd> (matched first, above) with no affiliates has nobody to split with.
         let is_child = pictures.iter().all(|p| p.1.iter().all(|(stem, own)| *own == row && lower(&name).ends_with(&format!("_{}", lower(stem)))));
@@ -862,15 +898,15 @@ pub fn plan_full(
         let (image, first_stems, from_ps2) = pictures.next().expect("a row has a source");
         // The rest go to rows of their TXDs (DECISIONS 105): the game asks for NAME_<txd> first when NAME has
         // hassibling=1.
-        let mut children: Vec<(ImageRGBA, Vec<(String, usize)>)> = pictures.map(|p| (p.0, p.1)).collect();
+        let mut children: Vec<(Picture, Vec<(String, usize)>)> = pictures.map(|p| (p.0, p.1)).collect();
         let d = &mut plan.databases[k];
-        if d.data.entries[row].line.contains(&format!("img={:08x}", image_hash(&image))) {
-            plan.note("identical", at, &name, "");
-        } else if !allow_resize && (d.data.width_of(row), d.data.height_of(row)) != (image.width, image.height) {
-            let detail = format!("database {}x{}, source {}x{}", d.data.width_of(row), d.data.height_of(row), image.width, image.height);
+        if d.data.entries[row].line.contains(&format!("img={:08x}", image_hash(&image.image))) {
+            made_from_these.push((k, row, image));
+        } else if !allow_resize && (d.data.width_of(row), d.data.height_of(row)) != (image.image.width, image.image.height) {
+            let detail = format!("database {}x{}, source {}x{}", d.data.width_of(row), d.data.height_of(row), image.image.width, image.image.height);
             plan.note("other size", at, &name, detail);
         } else if let Some(gap) =
-            (from_ps2 && !whole_map).then(|| d.data.decode(row).ok()).flatten().map(|old| picture_gap(&old, &image)).filter(|&g| g > SAME_PICTURE)
+            (from_ps2 && !whole_map).then(|| d.data.decode(row).ok()).flatten().map(|old| picture_gap(&old, &image.image)).filter(|&g| g > SAME_PICTURE)
         {
             // The PS2 has other pictures under names the PS3 uses for its own (a plain "yellow" against a helipad "H").
             // Only PS2 dictionaries are judged: a PC or edited TXD with another picture is a retexture. The game's
@@ -878,7 +914,7 @@ pub fn plan_full(
             plan.note("other picture", at, &name, format!("differs by {gap:.0} of 255 from the game's texture, kept for other TXDs"));
             children.insert(0, (image, first_stems));
         } else {
-            d.data.replace(row, image, None)?;
+            d.data.replace_picture(row, image, None)?;
             d.changed += 1;
             plan.note("replaced", at, &name, "");
         }
@@ -895,6 +931,7 @@ pub fn plan_full(
             }
         }
     }
+    keep_or_store_again(&mut plan, made_from_these, exact)?;
     for (key, (model, name)) in needed {
         let database = key.1;
         if let Some(other) = spellings.get(&key.0).filter(|v| v.len() > 1) {
@@ -906,7 +943,7 @@ pub fn plan_full(
             (found, Some(k)) if !found.is_empty() => {
                 // The picture most TXDs give takes NAME (ties: the first read); a TXD with another picture gets
                 // NAME_<txd> (DECISIONS 105, 109).
-                let mut pictures: Vec<(ImageRGBA, Vec<String>)> = Vec::new();
+                let mut pictures: Vec<(Picture, Vec<String>)> = Vec::new();
                 for (stem, image) in found {
                     match pictures.iter_mut().find(|p| p.0 == image) {
                         Some(p) => p.1.push(stem),
@@ -916,7 +953,7 @@ pub fn plan_full(
                 pictures.sort_by_key(|p| std::cmp::Reverse(p.1.len()));
                 let mut pictures = pictures.into_iter();
                 let (image, _) = pictures.next().expect("not empty");
-                let row = plan.databases[k].data.add(&name, image, None)?;
+                let row = plan.databases[k].data.add_picture(&name, image, None)?;
                 plan.databases[k].changed += 1;
                 let at = plan.databases[k].name;
                 plan.note("added texture", at, &name, format!("needed by {model}"));
@@ -932,7 +969,38 @@ pub fn plan_full(
             }
         }
     }
+    if let Some(limit) = exact {
+        plan.keep_exact(limit);
+    }
     Ok(plan)
+}
+
+/// Rows made from the very pictures of the source: one whose copy in the database is worse than a new one gets the picture again.
+fn keep_or_store_again(plan: &mut Plan, rows: Vec<(usize, usize, Picture)>, exact: Option<f64>) -> Result<()> {
+    for k in 0..plan.databases.len() {
+        let of_this = || rows.iter().filter(|r| r.0 == k).map(|r| (r.1, &r.2));
+        let d = &plan.databases[k];
+        let worse = d.data.held_worse(&of_this().collect::<Vec<_>>());
+        for ((row, picture), worse) in of_this().zip(worse) {
+            let d = &mut plan.databases[k];
+            let far = |limit| {
+                let image = &picture.image;
+                d.data.decode(row).is_ok_and(|held| same_size(&held, image) && difference(&image.pixels, &held.pixels, held.width as usize, false, limit) > limit)
+            };
+            let again = worse || exact.is_some_and(far);
+            let (at, name) = (d.name, d.data.entries[row].name.clone());
+            if again {
+                d.data.replace_picture(row, picture.clone(), None)?;
+                d.changed += 1;
+            }
+            plan.note(if again { "stored again" } else { "identical" }, at, &name, if again { "the game's copy of this picture was compressed worse" } else { "" });
+        }
+    }
+    Ok(())
+}
+
+fn same_size(a: &ImageRGBA, b: &ImageRGBA) -> bool {
+    (a.width, a.height) == (b.width, b.height)
 }
 
 /// The rows the game reads for the texture `short` of the TXD `txd`: NAME_<txd> when NAME, or a row it points to, has
@@ -970,7 +1038,7 @@ fn has_sibling(data: &TextureDatabase, row: usize) -> bool {
 /// Gives the TXD `stem` its own picture of the texture `name` (row `row` of database `k`): a row NAME_<stem>, and
 /// hassibling=1 on NAME, as the game's own databases do (DECISIONS 105). The game looks for NAME_<current TXD> when
 /// any row named NAME has hassibling=1 (TextureDatabaseRuntime::GetTexture, PS3 0x81f84).
-fn add_child(plan: &mut Plan, k: usize, row: usize, name: &str, stem: &str, image: &ImageRGBA) -> Result<()> {
+fn add_child(plan: &mut Plan, k: usize, row: usize, name: &str, stem: &str, image: &Picture) -> Result<()> {
     let child = format!("{name}_{stem}");
     let d = &mut plan.databases[k];
     let at = d.name;
@@ -979,9 +1047,9 @@ fn add_child(plan: &mut Plan, k: usize, row: usize, name: &str, stem: &str, imag
     }
     match d.data.find_by_name(&child) {
         Some(i) if d.data.is_affiliate(i) => return own_picture(plan, k, i, stem, image),
-        Some(i) => d.data.replace(i, image.clone(), None)?,
+        Some(i) => d.data.replace_picture(i, image.clone(), None)?,
         None => {
-            d.data.add(&child, image.clone(), None)?;
+            d.data.add_picture(&child, image.clone(), None)?;
         }
     }
     d.changed += 1;
@@ -991,20 +1059,20 @@ fn add_child(plan: &mut Plan, k: usize, row: usize, name: &str, stem: &str, imag
 
 /// The affiliate row `own` (NAME_<stem> pointing to another row) becomes a row with its own picture, same name and
 /// flags: the game crashes when an affiliate row also carries a picture, so the row is replaced (DECISIONS 108).
-fn own_picture(plan: &mut Plan, k: usize, own: usize, stem: &str, image: &ImageRGBA) -> Result<()> {
+fn own_picture(plan: &mut Plan, k: usize, own: usize, stem: &str, image: &Picture) -> Result<()> {
     let d = &mut plan.databases[k];
     let at = d.name;
     let name = d.data.entries[own].name.clone();
     // Two TXDs of one name (in different archives) reach the same row: the second finds it already turned.
     let Some(own) = d.data.find_by_name(&name).filter(|&i| d.data.is_affiliate(i)) else {
         let i = d.data.find_by_name(&name).ok_or_else(|| format!("{name}: row lost"))?;
-        d.data.replace(i, image.clone(), None)?;
+        d.data.replace_picture(i, image.clone(), None)?;
         plan.note("txd texture", at, &name, format!("{stem}.txd again: the last one read is kept"));
         return Ok(());
     };
     let sibling = d.data.property_of(own, "hassibling");
     d.data.erase(own);
-    let new = d.data.add(&name, image.clone(), None)?;
+    let new = d.data.add_picture(&name, image.clone(), None)?;
     if let Some(v) = sibling {
         d.data.set_property_of(new, "hassibling", &v);
     }

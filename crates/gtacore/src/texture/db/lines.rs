@@ -10,7 +10,11 @@ pub(super) fn make_image_line(name: &str, image: &ImageRGBA, alpha_mode: i32, so
     }
     // A row without mipmode has a mip chain; mipmode=0 says it has none.
     let mip = if chain { "" } else { " mipmode=0" };
-    s.push_str(&format!(" img={:08x}{mip} alphamode={alpha_mode}", image_hash(image)));
+    s.push_str(&format!(" img={:08x}{mip}", image_hash(image)));
+    // alphamode turns on the alpha test and blending: only for pictures that have alpha, as in the game's own rows (DECISIONS 140).
+    if image.has_alpha() {
+        s.push_str(&format!(" alphamode={alpha_mode}"));
+    }
     s
 }
 

@@ -91,6 +91,8 @@ pub struct Options {
     /// game import: translate and import the IPL files too.
     pub with_ipl: bool,
     pub whole_map: bool,
+    /// game import: pictures DXT changes by more than this are stored without it.
+    pub exact: Option<f64>,
     /// texdb replace: only images of the row's size.
     pub same_size: bool,
     /// texdb replace: folders searched below their top level.
@@ -148,7 +150,7 @@ usage: GTASAtool <command> ...   (details in README.md)
   texdb take   DATABASE.txt PC.img OUTDIR [--rows EXCEPTIONS]   the PC's own data for every texture that is the same picture
   texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
   texdb compare    DATABASE.txt SOURCE.img|SOURCE.txd REPORT.csv [--rows LIST]
-  game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--whole-map] [--uv2-in-weights]
+  game import  USRDIR SOURCE... [--dry-run] [--allow-resize] [--with-ipl] [--whole-map] [--uv2-in-weights] [--exact LIMIT]
   game minfo   USRDIR [--dry-run] [--always]    mods/models/MINFO.BIN for the game plus its mods folder
   game cinfo   USRDIR OUT.BIN [--compare ORIG.BIN] [--no-mods]  models/CINFO.BIN computed from the game's IDE/IPL/COL
   game limits  USRDIR [--mapcache]              the map counts of the game plus its mods folder against the PS3 limits
@@ -161,7 +163,8 @@ usage: GTASAtool <command> ...   (details in README.md)
   dat export   FILE.dat OUT.csv
   dat import   FILE.dat IN.csv OUT.dat
 options: --skinned keep|native (with --target); --uv2-in-weights: second UV set of unskinned models -> bone weight
-  attribute (PS3 car env2 patch)
+  attribute (PS3 car env2 patch); --exact LIMIT (list: exact=LIMIT): pictures DXT changes by more than LIMIT (0-255,
+  mean) are stored as RGB565 or RGBA8888
 Writes never change the input. Exit code 0 = ok, 1 = problems found, 2 = error.
 ";
 
@@ -250,6 +253,7 @@ fn run(args: Vec<String>) -> Result<u8> {
             "--allow-resize" => o.allow_resize = true,
             "--with-ipl" => o.with_ipl = true,
             "--whole-map" => o.whole_map = true,
+            "--exact" => o.exact = Some(gtacore::import::build::read_limit(&value()?)?),
             "--same-size" => o.same_size = true,
             "--recursive" => o.recursive = true,
             "--strip-suffix" => o.strip_suffix = true,
@@ -279,7 +283,7 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
         ("img", "pipes") if n >= 4 => return cmd_img::pipes(p(1), p(2), &rest[3..], o.animated),
         ("img", "prelit") if n >= 4 => return cmd_img::prelit(p(1), p(2), &rest[3..], (!o.brightened.is_empty()).then(|| Path::new(&o.brightened))),
         ("img", "mods-img") if n == 3 => return cmd_img::mods_img(p(1), p(2), o),
-        ("game", "import") if n >= 3 => return cmd_game::import(p(1), &rest[2..], o.dry_run, o.allow_resize, o.with_ipl, o.whole_map, o.target.prepare.uv2_in_weights),
+        ("game", "import") if n >= 3 => return cmd_game::import(p(1), &rest[2..], o.dry_run, o.allow_resize, o.with_ipl, o.whole_map, o.target.prepare.uv2_in_weights, o.exact),
         ("game", "minfo") if n == 2 => return cmd_game::minfo(p(1), o.dry_run, o.always),
         ("game", "cinfo") if n == 3 => return cmd_game::cinfo(p(1), p(2), o),
         ("game", "limits") if n == 2 => return cmd_game::limits(p(1), o.mapcache),

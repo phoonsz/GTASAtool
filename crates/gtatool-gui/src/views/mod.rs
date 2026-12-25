@@ -271,14 +271,15 @@ pub(crate) fn escape_pressed() -> bool {
 }
 
 /// Choices of the store-format select, in the order they are listed.
-pub(crate) const STORE_CHOICES: [StoreAs; 5] =
-    [StoreAs::Auto, StoreAs::Rgba8888, StoreAs::Rgba4444, StoreAs::Dxt1, StoreAs::Dxt5];
+pub(crate) const STORE_CHOICES: [StoreAs; 6] =
+    [StoreAs::Auto, StoreAs::Rgba8888, StoreAs::Rgba4444, StoreAs::Rgb565, StoreAs::Dxt1, StoreAs::Dxt5];
 
 /// None for Auto: the caller shows the localized text.
 pub(crate) fn store_as_label(how: StoreAs) -> Option<&'static str> {
     match how {
         StoreAs::Rgba8888 => Some("RGBA8888"),
         StoreAs::Rgba4444 => Some("RGBA4444"),
+        StoreAs::Rgb565 => Some("RGB565"),
         StoreAs::Dxt1 => Some("DXT1"),
         StoreAs::Dxt5 => Some("DXT5"),
         StoreAs::Auto => None,
