@@ -185,7 +185,7 @@ pub fn replace(txt: &Path, out: &Path, inputs: &[String], o: &Options) -> Result
     par::in_order(&jobs, PICTURES, |j| picture(&j.file), |j, loaded| {
         let (image, hash) = loaded?;
         println!("replace  {} ({}x{} -> {}x{})", j.name, db.width_of(j.index), db.height_of(j.index), image.width, image.height);
-        db.replace(j.index, image, hash)
+        db.replace_picture(j.index, Picture { single: o.one_level, ..image.into() }, hash)
     })?;
     write_database(&db, out, jobs.len(), o.dry_run)?;
     Ok(0)
@@ -216,7 +216,7 @@ pub fn add(txt: &Path, out: &Path, inputs: &[String], o: &Options) -> Result<u8>
                 };
                 let (image, hash) = loaded?;
                 println!("add      {name} ({}x{})", image.width, image.height);
-                db.add(&name, image, hash)?;
+                db.add_picture(&name, Picture { single: o.one_level, ..image.into() }, hash)?;
                 added += 1;
             }
         }

@@ -39,6 +39,17 @@ pub(super) fn update_image_line(line: &str, image: &ImageRGBA, source_hash: Opti
     line
 }
 
+/// The row's mipmode for a picture on a platform with mip chains: 0 for one that is drawn from a single level, none for one that
+/// brought smaller levels; any other leaves the row as it is (DECISIONS 142).
+pub(super) fn with_levels_of(line: String, picture: &Picture, chain: bool) -> String {
+    match picture {
+        _ if !chain => line,
+        Picture { single: true, .. } => text::set_property(&line, "mipmode", "0"),
+        Picture { mips, .. } if !mips.is_empty() => text::remove_property(&line, "mipmode"),
+        _ => line,
+    }
+}
+
 /// The levels below `img` down to 1x1, each the same as `shrink_image` to its size. A picture with alpha is halved from level
 /// to level. An opaque one is always shrunk from the whole picture: for power-of-two sizes the boxes of a
 /// level are four boxes of the level above it, so their sums are added up instead of read again.

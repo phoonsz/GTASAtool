@@ -440,6 +440,30 @@ fn added_texture_row_has_png_and_img() {
 }
 
 #[test]
+fn a_picture_drawn_from_one_level_gets_no_smaller_ones() {
+    // DECISIONS 142: the PS2 has one level of nearly every texture; the PS3 database says so with mipmode=0 and the mip bit clear
+    use gtacore::texture::picture::Picture;
+    let root = source("one_level", "ps3");
+    let mut db = open(&root.join("src"));
+    let picture = |single: bool, mips: Vec<ImageRGBA>| Picture { image: gradient(16, 16), mips, dxt: None, single };
+    let first = db.entries[0].name.clone();
+    db.replace_picture(0, picture(true, Vec::new()), None).unwrap();
+    db.add_picture("chain", picture(false, Vec::new()), None).unwrap();
+    db.add_picture("one", picture(true, Vec::new()), None).unwrap();
+    db.save_as(&root.join("out")).unwrap();
+    let mut out = open(&root.join("out"));
+    let row = |db: &gtacore::texture::db::TextureDatabase, n: &str| db.find_by_name(n).unwrap();
+    assert!(!out.mip_mode_of(row(&out, &first)) && !out.mip_mode_of(row(&out, "one")) && out.mip_mode_of(row(&out, "chain")));
+    // the same picture again: only the row with smaller levels has something to gain
+    let (one, chain) = (row(&out, "one"), row(&out, "chain"));
+    let p = Picture { image: out.decode(one).unwrap(), single: true, ..Default::default() };
+    assert_eq!(out.held_worse(&[(one, &p), (chain, &p)]), [false, true]);
+    // a picture that brings smaller levels takes the mark away
+    out.replace_picture(one, picture(false, vec![gradient(8, 8)]), None).unwrap();
+    assert!(out.mip_mode_of(one));
+}
+
+#[test]
 fn replace_updates_or_drops_the_existing_fingerprints() {
     let root = source("hash_replace", "dxt");
     let txt = text(root.join("src/db.txt")).replacen(
@@ -963,7 +987,7 @@ fn dxt_data_of_a_txd_is_stored_byte_for_byte() {
 fn levels_a_picture_brings_are_used_and_the_rest_come_from_the_first() {
     let root = source("own_levels", "ps3");
     let solid = |w: u32, v: u8| ImageRGBA { width: w, height: w, pixels: [v, v, v, 255].repeat((w * w) as usize) };
-    let picture = gtacore::texture::picture::Picture { image: solid(16, 0), mips: vec![solid(8, 255)], dxt: None };
+    let picture = gtacore::texture::picture::Picture { image: solid(16, 0), mips: vec![solid(8, 255)], dxt: None, single: false };
     let mut db = open(&root.join("src"));
     db.add_picture("tex", picture, None).unwrap();
     db.save_as(&root.join("out")).unwrap();

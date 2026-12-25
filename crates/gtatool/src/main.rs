@@ -85,6 +85,8 @@ pub struct Options {
     pub rows: String,
     /// img prelit: file with the models known to be brightened that the PS2 cannot tell about.
     pub brightened: String,
+    /// texdb replace, add: the pictures are drawn from one level at every distance, as the PS2 does (DECISIONS 142).
+    pub one_level: bool,
     /// img pipes: also the models with UV animations.
     pub animated: bool,
     pub allow_resize: bool,
@@ -144,8 +146,8 @@ usage: GTASAtool <command> ...   (details in README.md)
   texdb list       DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]
   texdb validate   DATABASE.txt
   texdb export     DATABASE.txt OUTDIR [NAME...] [--platform dxt|etc|pvr|360|ps3]
-  texdb replace    DATABASE.txt OUTDIR FILE|FOLDER... [--same-size] [--recursive] [--strip-suffix]
-  texdb add        DATABASE.txt OUTDIR FILE|FOLDER...
+  texdb replace    DATABASE.txt OUTDIR FILE|FOLDER... [--same-size] [--recursive] [--strip-suffix] [--one-level]
+  texdb add        DATABASE.txt OUTDIR FILE|FOLDER... [--one-level]
   texdb delete     DATABASE.txt OUTDIR NAME...
   texdb take   DATABASE.txt PC.img OUTDIR [--rows EXCEPTIONS]   the PC's own data for every texture that is the same picture
   texdb import-txd DATABASE.txt SOURCE.img|SOURCE.txd OUTDIR [--dry-run] [--allow-resize]
@@ -229,6 +231,7 @@ fn run(args: Vec<String>) -> Result<u8> {
                     _ => return Err("--skinned is keep or native".into()),
                 }
             }
+            "--one-level" => o.one_level = true,
             "--uv2-in-weights" => o.target.prepare.uv2_in_weights = true,
             "--sort" => o.sort = value()?,
             "--find" => o.find = value()?,

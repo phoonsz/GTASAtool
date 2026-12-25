@@ -1289,3 +1289,13 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
 - Atomics with the PS2's car pipeline (0x53F20084) in a model that is no vehicle (12 cutscene cars) get the plugin 0x253F2F3 = 0x53F2009A: the PS3 gives the car pipeline only to vehicles, to
   this mark, and to six names in its program (0x7c1b78).
 - Test: an_effect_without_a_ps2_pipeline_is_off_and_cars_outside_vehicles_are_marked.
+
+## 142. Textures that the PS2 draws from one level get no smaller ones (2026-12-25)
+- Found by the owner in the prologue: the leaves of the palms (veg_palm04) are thin and jagged on the PS2, a blurred, fuller mass on the PS3.
+- The PS2's file has one level of vegaspalm01_128 and of all but 248 of the textures in gta3.img (raster flag 0x8000, and the size of the pixel data). It samples that level at every distance. We made
+  the levels down to 1x1 for every picture, and the PS3 blends between them (trilinear).
+- The PS3's databases can say it: mipmode=0 in the row and bit 0 of the record's height clear (430 stock rows); the game then sets no mip filter (batexdb_runtime.cpp).
+- `Picture::single`: set for a PS2 texture without smaller levels; the row gets mipmode=0 and the record one level. A PS2 texture with levels keeps them and loses mipmode=0. A row made from
+  the same picture before is stored again when it still has the chain. `texdb replace|add --one-level` for pictures that come as image files.
+- Cost: distant surfaces shimmer as on the PS2; the RSX reads more texture memory per pixel far away. A quarter less data in the files and in video memory.
+- Test: a_picture_drawn_from_one_level_gets_no_smaller_ones.

@@ -77,7 +77,7 @@ impl TextureEntry {
     }
 
     fn hold(&mut self, picture: Picture) {
-        let Picture { mut image, mips, dxt } = picture;
+        let Picture { mut image, mips, dxt, .. } = picture;
         if dxt.is_some() {
             image.pixels = Vec::new();
         }
@@ -458,7 +458,7 @@ impl TextureDatabase {
 
     /// The same with a picture as its file holds it: DXT data and smaller levels are stored as they are (DECISIONS 138).
     pub fn replace_picture(&mut self, index: usize, picture: Picture, source_hash: Option<u32>) -> Result<()> {
-        let line = self.replaced_line(index, &picture.image, source_hash)?;
+        let line = with_levels_of(self.replaced_line(index, &picture.image, source_hash)?, &picture, self.writes_mip_chains());
         self.put(Replacement { index, line, picture });
         Ok(())
     }
@@ -489,7 +489,8 @@ impl TextureDatabase {
     /// `replace_picture` up to the point where the database changes, so that it can be done for many rows at once; `put`
     /// finishes it.
     pub fn replacement(&self, index: usize, picture: Picture) -> Result<Replacement> {
-        Ok(Replacement { index, line: self.replaced_line(index, &picture.image, None)?, picture })
+        let line = with_levels_of(self.replaced_line(index, &picture.image, None)?, &picture, self.writes_mip_chains());
+        Ok(Replacement { index, line, picture })
     }
 
     pub fn put(&mut self, r: Replacement) {
@@ -499,11 +500,12 @@ impl TextureDatabase {
     }
 
     /// The rows were made from these very pictures, but what the database holds of them was compressed worse, some of it twice
-    /// (DECISIONS 134): which ones would gain by being stored again.
+    /// (DECISIONS 134), or it has smaller levels that the picture's own game does not have: which ones would gain by being stored again.
     pub fn held_worse(&self, rows: &[(usize, &Picture)]) -> Vec<bool> {
         crate::par::map(rows, |(row, picture)| {
             let same_size = |i: &ImageRGBA| (i.width, i.height) == (picture.image.width, picture.image.height);
-            self.decode(*row).is_ok_and(|held| same_size(&held) && picture.better_than(&held))
+            let levels = picture.single && self.mip_mode_of(*row) && self.writes_mip_chains();
+            levels || self.decode(*row).is_ok_and(|held| same_size(&held) && picture.better_than(&held))
         })
     }
 
@@ -531,7 +533,7 @@ impl TextureDatabase {
         }
         let index = self.entries.len();
         let chain = self.writes_mip_chains();
-        let line = make_image_line(name, image, 2, source_hash, chain);
+        let line = with_levels_of(make_image_line(name, image, 2, source_hash, chain), &picture, chain);
         let mut entry = TextureEntry { name: name.to_string(), line, ..Default::default() };
         entry.hold(picture);
         self.entries.push(entry);

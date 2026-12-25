@@ -193,6 +193,7 @@ pub fn picture(d: &[u8], tex: &Texture) -> Picture {
     let mut out = Picture::from(tex.image.clone());
     if tex.first_level.is_empty() {
         out.mips = super::ps2::smaller_levels(d, tex.native.start + 12, tex.native.end);
+        out.single = out.mips.is_empty();
         return out;
     }
     let (w, h) = (tex.image.width, tex.image.height);

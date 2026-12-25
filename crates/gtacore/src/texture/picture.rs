@@ -24,6 +24,8 @@ pub struct Picture {
     /// The smaller levels the file has (none when they are in `dxt`).
     pub mips: Vec<ImageRGBA>,
     pub dxt: Option<Dxt>,
+    /// Its game draws it at every distance from this one level, as the PS2 does with nearly all of its textures (DECISIONS 142).
+    pub single: bool,
 }
 
 /// Two dictionaries hold one picture when its first level is the same.
@@ -35,7 +37,7 @@ impl PartialEq for Picture {
 
 impl From<ImageRGBA> for Picture {
     fn from(image: ImageRGBA) -> Self {
-        Picture { image, mips: Vec::new(), dxt: None }
+        Picture { image, mips: Vec::new(), dxt: None, single: false }
     }
 }
 
