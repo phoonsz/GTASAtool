@@ -165,7 +165,7 @@ pub(super) fn pc_geometry(input: In, geo: &Geometry, number: usize, list: &mut V
     }
 
     let mut ext = Vec::new();
-    chunk(&mut ext, 0x50E, &bin_mesh(&tris, true));
+    chunk(&mut ext, 0x50E, &bin_mesh(&tris, &mesh_order(&tris), true));
     if let (Some(w), Some(b)) = (wgt, bix) {
         chunk(&mut ext, 0x116, &pc_skin(input, geo, w, b)?);
     }

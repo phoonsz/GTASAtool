@@ -239,3 +239,47 @@ fn skin_weights_sent_before_the_positions_are_kept_and_night_colours_dropped() {
     assert_eq!(w, [1.0, 0.0, 0.0, 0.0, 0.75, 0.25, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
     assert!(find(0x253_F2F9).is_none(), "the PS2 draws skinned models without night colours");
 }
+
+// Two materials whose PS2 order is not their number: the see-through one is drawn last (DECISIONS 143).
+#[test]
+fn pieces_stay_in_the_order_the_ps2_draws_them() {
+    let mut split = words(&[0x3000_0002, 3, 0, 0x6D04_8000]);
+    split.extend(words(&[0x6000_0001, 0, 0, 0]));
+    split.extend(words(&[0x0400_0003, 0x1500_0000, 0, 0]));
+    for p in [[0i16, 0, 0, 0], [1024, 0, 0, 0], [0, 1024, 0, 0], [30000, 30000, 30000, 0]] {
+        split.extend(p.iter().flat_map(|c| c.to_le_bytes()));
+    }
+    let mut native = words(&[4]);
+    for _ in 0..2 {
+        native.extend(words(&[split.len() as u32, 0]));
+        native.extend(&split);
+    }
+    let ext = [chunk(0x50E, &words(&[1, 2, 6, 3, 1, 3, 0])), chunk(0x510, &chunk(1, &native))].concat();
+    let mut st = words(&[0x0100_0003, 2, 6, 1]);
+    st.extend([0; 24]);
+    let material = chunk(7, &[chunk(1, &words(&[0, 0xFFFF_FFFF, 0, 0, 0x3F80_0000, 0x3F80_0000, 0x3F80_0000])), chunk(3, &[])].concat());
+    let materials = chunk(8, &[chunk(1, &words(&[2, u32::MAX, u32::MAX])), material.clone(), material].concat());
+    let geo = [chunk(1, &st), materials, chunk(3, &ext)].concat();
+    let list = [chunk(1, &words(&[1])), chunk(0x0F, &geo)].concat();
+    let frame = words(&[1, 0x3F80_0000, 0, 0, 0, 0x3F80_0000, 0, 0, 0, 0x3F80_0000, 0, 0, 0, u32::MAX, 0]);
+    let frames = chunk(0x0E, &[chunk(1, &frame), chunk(3, &[])].concat());
+    let dff = chunk(0x10, &[chunk(1, &words(&[0, 0, 0])), frames, chunk(0x1A, &list)].concat());
+    let order = |d: &[u8], index: usize| -> Vec<u32> {
+        let at = d.windows(4).position(|w| w == 0x50Eu32.to_le_bytes()).expect("bin mesh") + 12;
+        let word = |p: usize| u32::from_le_bytes(d[p..p + 4].try_into().unwrap());
+        let mut p = at + 12;
+        (0..word(at + 4))
+            .map(|_| {
+                let m = word(p + 4);
+                p += 8 + index * word(p) as usize;
+                m
+            })
+            .collect()
+    };
+    let pc = ps2::ps2_to_pc(&dff).unwrap().data;
+    assert_eq!(order(&pc, 4), [1, 0]);
+    let r = convert::pc_to_wdgl(&pc);
+    assert!(r.ok, "{}", r.error);
+    let mobile = r.data;
+    assert_eq!(order(&mobile, 2), [1, 0]);
+}

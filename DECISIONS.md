@@ -1299,3 +1299,10 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
   the same picture before is stored again when it still has the chain. `texdb replace|add --one-level` for pictures that come as image files.
 - Cost: distant surfaces shimmer as on the PS2; the RSX reads more texture memory per pixel far away. A quarter less data in the files and in video memory.
 - Test: a_picture_drawn_from_one_level_gets_no_smaller_ones.
+
+## 143. The pieces of a model keep the order the PS2 draws them in (2026-12-25)
+- Found while comparing the prologue's police car: the bin mesh of a PS2 file lists its splits in drawing order, with see-through materials last (cscopcarla92 body: ..., 14, 9, 15). `ps2_to_pc` and the
+  mobile writer grouped by material number, so the windows (9) were drawn, with depth, before the pieces behind them (10 to 15).
+- 386 models of the PS2 v1.03 came out in another order: 347 of gta3.img (mostly land with blended edges), 15 of gta_int, 24 cutscene models.
+- Now both steps keep the source's order; materials that the source's bin mesh does not name follow by number.
+- Test: pieces_stay_in_the_order_the_ps2_draws_them.

@@ -50,6 +50,7 @@ pub(super) fn mobile_geometry(input: In, gp: usize, list_end: usize, g: u32, lis
     let uv_base = q;
     q += 8 * n * sets as usize;
     let mut tris = Vec::new();
+    let mut order = Vec::new(); // of the materials, as the source draws them
     for _ in 0..num_tris {
         let get = |o| input.u16(o).map(u32::from);
         let t = Tri { b: get(q)?, a: get(q + 2)?, mat: get(q + 4)?, c: get(q + 6)? };
@@ -107,6 +108,7 @@ pub(super) fn mobile_geometry(input: In, gp: usize, list_end: usize, g: u32, lis
             };
             if wide {
                 let drawn = bin_mesh_triangles(input, c, nv, false, true)?;
+                order = mesh_order(&drawn);
                 let materials = |t: &[Tri]| t.iter().map(|t| t.mat).collect::<std::collections::BTreeSet<_>>();
                 if !drawn.is_empty() && materials(&drawn) != materials(&tris) {
                     tris = drawn;
@@ -264,7 +266,7 @@ pub(super) fn mobile_geometry(input: In, gp: usize, list_end: usize, g: u32, lis
     put32(&mut st, 0);
 
     let mut ext = Vec::new();
-    chunk(&mut ext, 0x50E, &bin_mesh(&tris, false));
+    chunk(&mut ext, 0x50E, &bin_mesh(&tris, &order, false));
     chunk(&mut ext, 0x510, &native);
     if skin.is_some() {
         // struct-like sub chunk: platform (2 = OpenGL), bone count, matrices

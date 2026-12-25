@@ -424,8 +424,15 @@ fn geometry(d: &[u8], body: usize, end: usize) -> Result<Out> {
 
     let mut e = Vec::new();
     let mut mesh = Vec::new();
-    let mut by_material: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
-    tris.iter().for_each(|(t, m)| by_material.entry(*m).or_default().extend(t));
+    // In the order of the PS2's splits, which is the order they are drawn in: see-through materials come last there, whatever
+    // their number (DECISIONS 143).
+    let mut by_material: Vec<(u32, Vec<u32>)> = Vec::new();
+    for (t, m) in &tris {
+        match by_material.iter_mut().find(|x| x.0 == *m) {
+            Some((_, idx)) => idx.extend(t),
+            None => by_material.push((*m, t.to_vec())),
+        }
+    }
     for x in [0, by_material.len() as u32, 3 * tris.len() as u32] {
         put32(&mut mesh, x);
     }

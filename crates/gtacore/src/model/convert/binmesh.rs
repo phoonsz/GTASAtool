@@ -46,22 +46,35 @@ pub(super) fn bin_mesh_triangles(input: In, bm: usize, nv: u32, cut_short: bool,
     Ok(tris)
 }
 
-// One mesh per material, in material order.
-pub(super) fn by_material(tris: &[Tri]) -> BTreeMap<u32, Vec<u32>> {
+// The materials in the order these triangles first use them: for a source's own bin mesh, the order it is drawn in.
+pub(super) fn mesh_order(tris: &[Tri]) -> Vec<u32> {
+    let mut order = Vec::new();
+    for t in tris {
+        if !order.contains(&t.mat) {
+            order.push(t.mat);
+        }
+    }
+    order
+}
+
+// One mesh per material, in the order given; materials that are not in it follow by number (DECISIONS 143).
+pub(super) fn by_material(tris: &[Tri], order: &[u32]) -> Vec<(u32, Vec<u32>)> {
     let mut map: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for t in tris {
         map.entry(t.mat).or_default().extend([t.a, t.b, t.c]);
     }
-    map
+    let mut meshes: Vec<_> = order.iter().filter_map(|m| map.remove(m).map(|v| (*m, v))).collect();
+    meshes.extend(map);
+    meshes
 }
 
 // A triangle-list bin mesh; PC uses u32 indices, mobile u16.
-pub(super) fn bin_mesh(tris: &[Tri], wide: bool) -> Vec<u8> {
-    let meshes = by_material(tris);
+pub(super) fn bin_mesh(tris: &[Tri], order: &[u32], wide: bool) -> Vec<u8> {
+    let meshes = by_material(tris, order);
     let mut out = Vec::new();
     put32(&mut out, 0);
     put32(&mut out, meshes.len() as u32);
-    put32(&mut out, meshes.values().map(|v| v.len() as u32).sum());
+    put32(&mut out, meshes.iter().map(|(_, v)| v.len() as u32).sum());
     for (mat, indices) in &meshes {
         put32(&mut out, indices.len() as u32);
         put32(&mut out, *mat);
