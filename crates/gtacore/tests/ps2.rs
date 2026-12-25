@@ -170,6 +170,30 @@ fn a_ps2_building_atomic_gets_the_pc_building_pipeline() {
     assert_eq!(atomic_extensions(&again.data)[0], exts[0]);
 }
 
+#[test]
+fn an_effect_without_a_ps2_pipeline_is_off_and_cars_outside_vehicles_are_marked() {
+    // DECISIONS 141: cstaxi92 asks for 0x1100E, which the PS2 game does not have; cscopcarla92 for the car pipeline.
+    let atomic = |pipe: u32, fx: u32| {
+        let ext = [chunk(0x1F, &words(&[0x131, pipe])), chunk(0x120, &words(&[fx]))].concat();
+        chunk(0x14, &[chunk(1, &words(&[0, 0, 5, 0])), chunk(3, &ext)].concat())
+    };
+    let ext = |pipe: u32, fx: u32| [chunk(0x1F, &words(&[0x131, pipe])), chunk(0x120, &words(&[fx]))].concat();
+    let atomics = [atomic(0x1100E, 1), atomic(0x1100D, 1), atomic(0x1100E, 0), atomic(0x53F20084, 1), atomic(0x53F20085, 1)];
+    let exts = atomic_extensions(&ps2::ps2_to_pc(&ps2_clump_with(&atomics)).unwrap().data);
+    assert_eq!(exts[0], ext(0x1100E, 0));
+    assert_eq!(exts[1], ext(0x1100D, 0));
+    assert_eq!(exts[2], ext(0x1100E, 0));
+    assert_eq!(exts[3], [ext(0x53F20084, 1), chunk(0x253F2F3, &words(&[0x53F2009A]))].concat());
+    assert_eq!(exts[4], ext(0x53F20085, 1));
+    // a vehicle (collision in the clump) keeps its atomics: the game sets its pipeline
+    let mut car = ps2_clump_with(&[atomic(0x53F20084, 1)]);
+    let extension = chunk(3, &chunk(0x253F2FA, &[0; 8]));
+    let size = u32::from_le_bytes(car[4..8].try_into().unwrap()) + extension.len() as u32;
+    car[4..8].copy_from_slice(&size.to_le_bytes());
+    car.extend(extension);
+    assert_eq!(atomic_extensions(&ps2::ps2_to_pc(&car).unwrap().data)[0], ext(0x53F20084, 1));
+}
+
 // The float form of a skinned model: a REF tag with the weights first, then the positions inline (DECISIONS 129).
 #[test]
 fn skin_weights_sent_before_the_positions_are_kept_and_night_colours_dropped() {

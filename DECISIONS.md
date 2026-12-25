@@ -1280,3 +1280,12 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
 ## 140. Added opaque pictures get no alphamode (2026-12-25)
 - Every added row was written with alphamode=2. The game turns on the alpha test for any alphamode and blending for 2, and the stock databases have it only on some rows
   (gta3: 874 of 12,447). Now an added row has it only when its picture has alpha, as `replace` already did (73).
+
+## 141. PS2 models that ask for a pipeline the PS2 does not have are drawn without effects (2026-12-25)
+- Found by the owner: the taxi of the first cutscenes (cstaxi92) shone all over. Its atomics have MatFX on (0x120 = 1), environment maps of strength 1.0 and the Right To Render id 0x1100E.
+- The PS2 game (v1.03, list at 0x60497c, lookup 0x3c1798) registers 28 pipelines: 0x1001-0x1003, 4-7, 0x11001/2 (skin) and 0x53F20080-0x93. RenderWare's MatFX ones, 0x1100B-0x11010, are
+  not there: the lookup gives nothing and the default pipeline draws the atomic, without the effect. The phone version had taken MatFX off its own copies of these models.
+- `ps2_to_pc` now writes 0x120 = 0 on such atomics: 18 cutscene models, smlplane_door, 15 models of interiors (kitchen units, int_boxing07, range_main).
+- Atomics with the PS2's car pipeline (0x53F20084) in a model that is no vehicle (12 cutscene cars) get the plugin 0x253F2F3 = 0x53F2009A: the PS3 gives the car pipeline only to vehicles, to
+  this mark, and to six names in its program (0x7c1b78).
+- Test: an_effect_without_a_ps2_pipeline_is_off_and_cars_outside_vehicles_are_marked.

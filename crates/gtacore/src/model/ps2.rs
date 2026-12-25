@@ -500,6 +500,15 @@ const PS2_BUILDING_PIPES: [u32; 5] = [0x53F20080, 0x53F20082, 0x53F2008C, 0x53F2
 /// The PC and mobile games' pipeline plugin and their CCustomBuildingPipeline id (DECISIONS 125).
 pub(super) const PIPELINE_PLUGIN: u32 = 0x253F2F3;
 pub(super) const BUILDING_PIPE: u32 = 0x53F2009C;
+/// PS2 id of the car pipeline of a whole atomic, and the PC and mobile games' CCustomCarEnvMapPipeline.
+const PS2_CAR_PIPE: u32 = 0x53F20084;
+const CAR_PIPE: u32 = 0x53F2009A;
+/// RenderWare's MatFX pipelines. The PS2 game never registers them (28 pipelines in its list, 0x60497c in v1.03), so an atomic
+/// that asks for one is drawn by the default pipeline, without any effect (DECISIONS 141).
+const PS2_MISSING_PIPES: std::ops::RangeInclusive<u32> = 0x1100B..=0x11010;
+const MATFX: u32 = 0x120;
+/// The collision in the clump of a vehicle. The games set the pipeline of vehicles themselves.
+const COLLISION_PLUGIN: u32 = 0x253F2FA;
 
 /// For each atomic of a PS2 model: whether a building pipeline draws it (its Right To Render plugin).
 pub fn building_atomics(d: &[u8]) -> Vec<bool> {
@@ -512,21 +521,36 @@ pub fn building_atomics(d: &[u8]) -> Vec<bool> {
     children(d, body, end).into_iter().filter(|c| c.0 == 0x14).map(|c| is_building(c.2, c.3).unwrap_or(false)).collect()
 }
 
-/// The atomic body with the PC/mobile building pipeline plugin added, when the PS2 draws it with its building
-/// pipeline and the atomic has no pipeline plugin yet (DECISIONS 125). None: keep the atomic as it is.
-fn building_pipeline(d: &[u8], body: usize, end: usize) -> Option<Vec<u8>> {
+/// The atomic body as the PC and mobile games must read it to draw it like the PS2 (None: as it is): the pipeline plugin where the PS2
+/// uses its building pipeline (DECISIONS 125) or, outside vehicles, its car pipeline, and no material effects where the
+/// PS2 has no pipeline for them (DECISIONS 141).
+fn atomic_as_drawn(d: &[u8], body: usize, end: usize, vehicle: bool) -> Option<Vec<u8>> {
     let kids = children(d, body, end);
     let (_, ext_body, ext_end) = find(&kids, 0x03)?;
     let ext = children(d, ext_body, ext_end);
-    if find(&ext, PIPELINE_PLUGIN).is_some() {
-        return None;
-    }
     let (_, rtr, rtr_end) = find(&ext, 0x1F)?;
-    if rtr_end - rtr < 8 || u32_at(d, rtr).ok()? != 0x131 || !PS2_BUILDING_PIPES.contains(&u32_at(d, rtr + 4).ok()?) {
+    if rtr_end - rtr < 8 || u32_at(d, rtr).ok()? != 0x131 {
         return None;
     }
+    let asked = u32_at(d, rtr + 4).ok()?;
     let mut new_ext = d[ext_body..ext_end].to_vec();
-    chunk(&mut new_ext, PIPELINE_PLUGIN, &BUILDING_PIPE.to_le_bytes());
+    if PS2_MISSING_PIPES.contains(&asked) {
+        let (_, fx, fx_end) = find(&ext, MATFX)?;
+        if fx_end - fx < 4 || u32_at(d, fx).ok()? == 0 {
+            return None;
+        }
+        new_ext[fx - ext_body..fx - ext_body + 4].fill(0);
+    } else {
+        let pipe = match asked {
+            _ if PS2_BUILDING_PIPES.contains(&asked) => BUILDING_PIPE,
+            PS2_CAR_PIPE if !vehicle => CAR_PIPE,
+            _ => return None,
+        };
+        if find(&ext, PIPELINE_PLUGIN).is_some() {
+            return None;
+        }
+        chunk(&mut new_ext, PIPELINE_PLUGIN, &pipe.to_le_bytes());
+    }
     let mut out = Vec::new();
     for (kind, start, _, e) in kids {
         if kind == 0x03 {
@@ -553,6 +577,7 @@ pub fn ps2_to_pc(d: &[u8]) -> Result<Converted> {
             continue;
         }
         let mut clump = Vec::new();
+        let vehicle = find(&children(d, body, end), 0x03).is_some_and(|(_, a, b)| find(&children(d, a, b), COLLISION_PLUGIN).is_some());
         for (kind, start, body, end) in children(d, body, end) {
             if kind == 0x03 {
                 // A vehicle's collision is a COL1 body here; the other versions read a COL3 block.
@@ -560,7 +585,7 @@ pub fn ps2_to_pc(d: &[u8]) -> Result<Converted> {
                 continue;
             }
             if kind == 0x14 {
-                match building_pipeline(d, body, end) {
+                match atomic_as_drawn(d, body, end, vehicle) {
                     Some(atomic) => chunk(&mut clump, 0x14, &atomic),
                     None => clump.extend_from_slice(&d[start..end]),
                 }
