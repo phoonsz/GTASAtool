@@ -1306,3 +1306,25 @@ import 354 IPL blocked + 1 DFF, now 0; PS3->PC 1 blocked (rccam.dff); PC->PS2 3 
 - 386 models of the PS2 v1.03 came out in another order: 347 of gta3.img (mostly land with blended edges), 15 of gta_int, 24 cutscene models.
 - Now both steps keep the source's order; materials that the source's bin mesh does not name follow by number.
 - Test: pieces_stay_in_the_order_the_ps2_draws_them.
+
+## 146. The DXT encoder with AVX2, same blocks (2026-12-26)
+- Nearly all the time of `game build`, `texdb take` and `texdb import-txd` is the encoder of 138. Speed on real work (half-size pictures, one thread): DXT1 0.20 -> 0.70 million pixels a second, DXT5 0.27 -> 0.91.
+- `dxt_wide.rs`: the cuts and the ends, eight at once, operation by operation as in the plain version (no fused multiply-add), chosen when the program runs. A test compares both.
+- Exact shortcuts: `settle` stops at indices another start already went on from; the ends of blocks of one colour are remembered; the best 16 of a table of cuts give the first limit.
+- DECISIONS 126 holds: `game build` of the PS2 map (80 files), `texdb take` and `texdb import-txd` write the same files as 1.4.3.
+- Seconds, 1.4.3 -> now (Ryzen 5 5600): map 99.7 -> 34.7, take 91.7 -> 20.3, import-txd 149.1 -> 25.5. Link-time optimization gave nothing.
+
+## 147. Own PNG writer (2026-12-26)
+- The one of Windows took most of the time of the exports. `png.rs`: filter by the smallest sum, one look back, codes for every block. txd export 12.8 -> 7.0 s, texdb export 6.4 -> 3.4 s, files 9% smaller.
+- 38,428 pictures of both exports have the same pixels (read with Pillow; 400 also with the reader of Windows). Pictures are still read by Windows.
+
+## 150. The number of threads follows the use of the processor (2026-12-30)
+- phoonsz: not a fixed part of the cores, but what the computer has free, before and during the work. `par` looks every 250 ms at the time of all cores (GetSystemTimes) minus its own (GetProcessTimes) and
+  leaves the other programs the cores they use; threads that have to rest look again every 10 ms, thread 0 always works. Less than 1.5 busy cores do not count: a computer nobody uses has them (virus scanner, the system writing this
+  program's files). The first look is taken when the program starts and counts before the first long piece of work, at least 50 ms later. The program runs below normal priority, unless somebody chose another one.
+- `GTASATOOL_THREADS=n` still asks for exactly n. The files are the same with any number (checked: texdb take of gta3, all threads and governed).
+- Ryzen 5 5600, texdb take of gta3 (155 s of work): 20 s with all threads, 21 s governed, 23 s while others want 4 or 8 of the 12 threads; those keep 79 % of their speed.
+
+## 151. `txd export --rows LIST`, `texdb take` without batches (2026-12-30)
+- LIST: lines "TXD, tab, texture": only those pictures are written. SA_Patcher's map steps need some hundred of several thousand; writing the files took most of the time (29 s of 121 s -> 1 s).
+- `take` prepared the dictionaries 64 at a time and every batch waited for its last large picture. The database keeps the pictures anyway, so all are prepared in one go.

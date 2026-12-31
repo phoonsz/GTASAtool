@@ -4,6 +4,7 @@ use crate::{Options, TargetOptions};
 use gtacore::model::{convert, mesh, rw};
 use gtacore::texture::{imageio, lookup, txd};
 use gtacore::{ops, par, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub fn info(file: &Path) -> Result<u8> {
@@ -201,8 +202,18 @@ pub fn convert_file(input: &Path, out: &Path, to_mobile: bool) -> Result<u8> {
 }
 
 /// The textures of every TXD in an IMG (or of one .txd file) written as PNG: OUTDIR/<txd>/<texture>.png.
-pub fn txd_export(source: &Path, outdir: &Path, txd_names: &[String]) -> Result<u8> {
-    let wanted = |s: &str| txd_names.is_empty() || txd_names.iter().any(|w| w.eq_ignore_ascii_case(s));
+/// `list`: a file of lines "TXD, tab, texture": only those textures (DECISIONS 151); empty: all of the dictionaries named.
+pub fn txd_export(source: &Path, outdir: &Path, txd_names: &[String], list: &str) -> Result<u8> {
+    let mut only: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if !list.is_empty() {
+        for line in String::from_utf8_lossy(&read_file(Path::new(list))?).lines().filter(|l| !l.trim().is_empty()) {
+            let (txd_name, texture) = line.split_once('\t').ok_or_else(|| format!("{list}: not TXD and texture: {line}"))?;
+            only.entry(txd_name.to_ascii_lowercase()).or_default().insert(texture.trim_end().to_ascii_lowercase());
+        }
+    }
+    let wanted = |s: &str| {
+        (list.is_empty() || only.contains_key(&s.to_ascii_lowercase())) && (txd_names.is_empty() || txd_names.iter().any(|w| w.eq_ignore_ascii_case(s)))
+    };
     let dicts = Files::dictionaries(source, wanted)?;
     let names: Vec<(usize, &str)> = dicts.names().map(entry_stem).enumerate().collect();
     let (mut written, mut skipped) = (0, 0);
@@ -218,7 +229,8 @@ pub fn txd_export(source: &Path, outdir: &Path, txd_names: &[String]) -> Result<
         let folder = outdir.join(name);
         create_dirs(&folder)?;
         let mut n = 0;
-        for t in dict.textures.iter().filter(|t| t.image.valid()) {
+        let asked = only.get(&name.to_ascii_lowercase());
+        for t in dict.textures.iter().filter(|t| t.image.valid() && asked.is_none_or(|a| a.contains(&t.name.to_ascii_lowercase()))) {
             if !is_safe_name(&t.name) {
                 return Err(format!("unsafe texture name '{}' in {name}.txd", t.name));
             }

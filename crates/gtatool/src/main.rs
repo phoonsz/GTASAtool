@@ -20,7 +20,7 @@
 //! GTASAtool rw check     FILE.dff|FILE.txd     RenderWare chunk-tree check
 //! GTASAtool rw info      FILE.dff              mobile native geometry: attributes, vertex buffer, position range
 //! GTASAtool dff convert  IN.dff OUT.dff pc|mobile   mobile (WDGL) DFF -> PC DFF, or PC DFF -> mobile
-//! GTASAtool txd export   SOURCE.img|SOURCE.txd OUTDIR [TXD...]   PNG per texture (OUTDIR/<txd>/<texture>.png)
+//! GTASAtool txd export   SOURCE.img|SOURCE.txd OUTDIR [TXD...] [--rows LIST]   PNG per texture (OUTDIR/<txd>/<texture>.png)
 //! GTASAtool dff rename   IN.dff OUT.dff OLD=NEW...   changes the texture names the model asks for
 //! GTASAtool dff rename-list LIST              the same for many: lines of IN.dff, OUT.dff, OLD=NEW... (tabs)
 //! GTASAtool dff batch    SOURCE OUTDIR --target pc|mobile [--skinned keep|native] [NAME...]
@@ -142,7 +142,7 @@ usage: GTASAtool <command> ...   (details in README.md)
   dff rename   IN.dff OUT.dff OLD=NEW...        texture names the model asks for
   dff rename-list LIST                          the same for many: lines of IN.dff, OUT.dff, OLD=NEW... (tabs)
   dff textures FILE.dff [--ide FILE...] [--txd-img IMG...]
-  txd export   SOURCE.img|SOURCE.txd OUTDIR [TXD...]
+  txd export   SOURCE.img|SOURCE.txd OUTDIR [TXD...] [--rows LIST]
   texdb list       DATABASE.txt [--sort name|size|alpha|state] [--desc] [--find TEXT]
   texdb validate   DATABASE.txt
   texdb export     DATABASE.txt OUTDIR [NAME...] [--platform dxt|etc|pvr|360|ps3]
@@ -303,7 +303,7 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
         ("dff", "rename") if n >= 4 => return cmd_rw::rename(p(1), p(2), &rest[3..]),
         ("dff", "rename-list") if n == 2 => return cmd_rw::rename_list(p(1)),
         ("dff", "textures") if n == 2 => return cmd_rw::textures(p(1), o),
-        ("txd", "export") if n >= 3 => return cmd_rw::txd_export(p(1), p(2), &rest[3..]),
+        ("txd", "export") if n >= 3 => return cmd_rw::txd_export(p(1), p(2), &rest[3..], &o.rows),
         ("dff", "batch") if n >= 3 => return cmd_rw::batch(p(1), p(2), &rest[3..], &o.target),
         ("dff", "convert") if n == 4 && (rest[3] == "pc" || rest[3] == "mobile") => {
             return cmd_rw::convert_file(p(1), p(2), rest[3] == "mobile")
@@ -328,6 +328,7 @@ fn dispatch(command: &str, rest: &[String], o: &Options) -> Result<u8> {
 }
 
 fn main() -> ExitCode {
+    gtacore::par::begin();
     let args = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     match run(args) {
         Ok(code) => ExitCode::from(code),

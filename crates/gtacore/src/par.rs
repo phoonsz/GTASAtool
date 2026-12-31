@@ -1,5 +1,6 @@
 //! Work spread over the processor's threads, with the results in the order of the input (DECISIONS 126): what is written
-//! is the same whatever the number of threads. `GTASATOOL_THREADS=1` runs everything on one.
+//! is the same whatever the number of threads. How many of them work follows what the other programs of the computer leave
+//! free, all the time (DECISIONS 150); `GTASATOOL_THREADS=n` asks for exactly n instead.
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,12 +9,140 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 /// How many pieces of work a caller prepares at a time, so that a whole game's converted files need not be in memory.
 pub const BATCH: usize = 512;
 
+fn asked() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("GTASATOOL_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0))
+}
+
 pub fn threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        let asked = std::env::var("GTASATOOL_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0);
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)).min(64)
-    })
+    *N.get_or_init(|| asked().unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)).min(64))
+}
+
+/// How many of `cores` to use while other programs keep `others` of them busy: all but those. A computer nobody uses is busy
+/// with about one and a half itself (virus scanner, the disk's own work for this program): those do not count. Never none.
+fn share(cores: usize, others: f64) -> usize {
+    if others < 1.5 {
+        return cores.max(1);
+    }
+    cores.saturating_sub(others.round() as usize).max(1)
+}
+
+/// Processor time so far, in one unit: (all cores, all cores doing nothing, this program). None: not known here.
+#[cfg(windows)]
+fn times() -> Option<(u64, u64, u64)> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(process: *mut c_void, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let (mut idle, mut kernel, mut user, mut own_kernel, mut own_user, mut unused) = (0, 0, 0, 0, 0, [0u64; 2]);
+    let [created, ended] = &mut unused;
+    // SAFETY: each pointer is that of a FILETIME-sized number of this function; the handle needs no closing
+    let ok = unsafe {
+        GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0
+            && GetProcessTimes(GetCurrentProcess(), created, ended, &mut own_kernel, &mut own_user) != 0
+    };
+    ok.then_some((kernel + user, idle, own_kernel + own_user)) // the kernel's time contains the idle time
+}
+
+#[cfg(not(windows))]
+fn times() -> Option<(u64, u64, u64)> {
+    None
+}
+
+struct Look {
+    at: std::time::Instant,
+    times: Option<(u64, u64, u64)>,
+    others: f64,
+}
+static LAST: Mutex<Option<Look>> = Mutex::new(None);
+
+/// To be called when the program starts: the first look at what the others use, and this program steps behind them, so that
+/// they get their cores at once when they need more.
+pub fn begin() {
+    if asked().is_none() {
+        *lock(&LAST) = Some(Look { at: std::time::Instant::now(), times: times(), others: 0.0 });
+        behind_others();
+    }
+}
+
+#[cfg(windows)]
+fn behind_others() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetPriorityClass(process: *mut c_void) -> u32;
+        fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+    }
+    // SAFETY: plain numbers and this process; from normal (0x20) to below normal (0x4000), a class somebody chose stays
+    unsafe {
+        if GetPriorityClass(GetCurrentProcess()) == 0x20 {
+            SetPriorityClass(GetCurrentProcess(), 0x4000);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn behind_others() {}
+
+/// Before a longer piece of work starts: long enough after `begin` to know what the others use.
+fn first_look(items: usize) {
+    const ENOUGH: u128 = 50;
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if items < 64 || asked().is_some() {
+        return;
+    }
+    DONE.call_once(|| {
+        let since = lock(&LAST).as_ref().map(|l| l.at.elapsed().as_millis());
+        let Some(since) = since else { return };
+        if since < ENOUGH {
+            std::thread::sleep(std::time::Duration::from_millis((ENOUGH - since) as u64));
+        }
+        if since < 250 {
+            look(true);
+        }
+    });
+}
+
+/// The number of threads that may work now, looked at again every quarter of a second.
+fn allowed() -> usize {
+    look(false)
+}
+
+fn look(at_once: bool) -> usize {
+    static NOW: AtomicUsize = AtomicUsize::new(usize::MAX);
+    if asked().is_some() {
+        return usize::MAX;
+    }
+    let Ok(mut last) = LAST.try_lock() else { return NOW.load(Ordering::Relaxed) };
+    if !at_once && last.as_ref().is_some_and(|l| l.at.elapsed().as_millis() < 250) {
+        return NOW.load(Ordering::Relaxed);
+    }
+    let new = times();
+    let mut others = last.as_ref().map_or(0.0, |l| l.others);
+    if let (Some((all, idle, own)), Some((all0, idle0, own0))) = (new, last.as_ref().and_then(|l| l.times)) {
+        let all = all.saturating_sub(all0);
+        if all > 0 {
+            let busy = all.saturating_sub(idle.saturating_sub(idle0)).saturating_sub(own.saturating_sub(own0));
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let now = busy as f64 / all as f64 * cores as f64;
+            others = if at_once { now } else { (others + now) / 2.0 }; // half the last look: one short peak does not count
+            NOW.store(share(cores, others), Ordering::Relaxed);
+        }
+    }
+    *last = Some(Look { at: std::time::Instant::now(), times: new, others });
+    NOW.load(Ordering::Relaxed)
+}
+
+/// Lets thread `n` rest while the other programs need its core, unless there is `nothing_left` to do. Thread 0 always works.
+fn wait_for_room(n: usize, nothing_left: impl Fn() -> bool) {
+    while n >= allowed().max(1) && !nothing_left() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// `f` of every item, in order. A panic in `f` goes on in the caller.
@@ -22,15 +151,18 @@ pub fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
     if n <= 1 {
         return items.iter().map(f).collect();
     }
+    first_look(items.len());
     let next = AtomicUsize::new(0);
     let mut out: Vec<Option<R>> = Vec::with_capacity(items.len());
     out.resize_with(items.len(), || None);
     std::thread::scope(|s| {
         let work: Vec<_> = (0..n)
-            .map(|_| {
-                s.spawn(|| {
+            .map(|n| {
+                let (next, f) = (&next, &f);
+                s.spawn(move || {
                     let mut mine = Vec::new();
                     loop {
+                        wait_for_room(n, || next.load(Ordering::Relaxed) >= items.len());
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(item) = items.get(i) else { return mine };
                         mine.push((i, f(item)));
@@ -98,11 +230,16 @@ pub fn in_order<T: Sync, R: Send, E>(items: &[T], ahead: usize, f: impl Fn(&T) -
     if n <= 1 {
         return items.iter().try_for_each(|item| each(item, f(item)));
     }
+    first_look(items.len());
     let line = Mutex::new(Line { waiting: VecDeque::new(), next: 0, taken: 0, stopped: false });
     let changed = Condvar::new();
-    let work = || {
+    let work = |n: usize| {
         let ended_early = StopOnDrop(&line, &changed);
         loop {
+            wait_for_room(n, || {
+                let l = lock(&line);
+                l.stopped || l.next >= items.len()
+            });
             let mut l = lock(&line);
             while !l.stopped && l.next < items.len() && l.next >= l.taken + ahead.max(1) {
                 l = changed.wait(l).unwrap_or_else(|e| e.into_inner());
@@ -124,7 +261,8 @@ pub fn in_order<T: Sync, R: Send, E>(items: &[T], ahead: usize, f: impl Fn(&T) -
         std::mem::forget(ended_early);
     };
     std::thread::scope(|s| {
-        (0..n).for_each(|_| drop(s.spawn(work)));
+        let work = &work;
+        (0..n).for_each(|n| drop(s.spawn(move || work(n))));
         let _ended = StopOnDrop(&line, &changed);
         for item in items {
             let mut l = lock(&line);
@@ -199,6 +337,17 @@ mod tests {
         let items: Vec<usize> = (0..200).collect();
         let run = || super::in_order(&items, 4, |&i| assert!(i != 50), |_, _| Ok::<(), ()>(()));
         assert!(std::panic::catch_unwind(run).is_err());
+    }
+
+    #[test]
+    fn leaves_the_cores_others_use() {
+        assert_eq!(super::share(12, 0.7), 12);
+        assert_eq!(super::share(12, 3.4), 9);
+        assert_eq!(super::share(12, 11.8), 1);
+        assert_eq!(super::share(1, 0.9), 1);
+        if let (Some(a), Some(b)) = (super::times(), { std::thread::sleep(std::time::Duration::from_millis(60)); super::times() }) {
+            assert!(b.0 > a.0 && b.1 >= a.1 && b.2 >= a.2);
+        }
     }
 
     #[test]

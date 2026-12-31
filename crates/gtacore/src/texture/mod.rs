@@ -4,6 +4,7 @@ pub mod db;
 pub mod imageio;
 pub mod lookup;
 mod dxt_enc;
+pub mod png;
 mod ps2;
 mod pvrtc2;
 mod pvrtc_enc;

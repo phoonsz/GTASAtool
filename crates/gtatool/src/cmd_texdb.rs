@@ -557,12 +557,11 @@ pub fn take(txt: &Path, source: &Path, out: &Path, list: &str) -> Result<u8> {
         Ok(out)
     };
     let wanted: Vec<(usize, Vec<(usize, usize)>)> = wanted.into_iter().collect();
-    for batch in wanted.chunks(PICTURES) {
-        for replacements in par::map(batch, |w| taken(&db, w)) {
-            for r in replacements? {
-                *(if r.is_copied() { &mut whole } else { &mut again }) += 1;
-                db.put(r);
-            }
+    // All at once: the database keeps every one of them anyway, and between batches the threads would wait for the last.
+    for replacements in par::map(&wanted, |w| taken(&db, w)) {
+        for r in replacements? {
+            *(if r.is_copied() { &mut whole } else { &mut again }) += 1;
+            db.put(r);
         }
     }
     println!("{whole} picture(s) with the PC's own data, {again} compressed from the PC's full picture");
